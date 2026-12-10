@@ -59,6 +59,10 @@ def fake_native_bridge():
             req = json.loads(conn.makefile('rb').readline())
             native_requests.append(req)
             reply = {'ok': True, 'windowReady': 1, 'width': 1280, 'height': 720, 'active': [], 'keyboard': FAKE_KEYBOARD}
+            if req.get('op') == 'viewport':
+                reply = {'ok': True, 'viewport': {'w': req['w'], 'h': req['h'], 'applied': True}}
+                if req.get('w') == 1234:   # stands in for the minimal build's answer
+                    reply = {'error': 'viewport needs full mode'}
             if req.get('op') == 'text' and req.get('insert') == 'FAIL':
                 reply = {'error': 'No text field is focused'}
             conn.sendall(json.dumps(reply).encode())
@@ -168,5 +172,27 @@ get_c, h = get('/health')
 health = json.loads(h.read())
 assert h.status == 200 and health['keyboard'] == FAKE_KEYBOARD, health
 print('PASS: text op passthrough (validation, defaults, limits, auth/origin/size, game error -> 400), keyboard state in /health')
+
+
+# --- adaptive viewport: op "viewport" through POST /input (validated, only w/h forwarded, minimal-mode error is not an error) ---
+native_requests.clear()
+status, data = post('/input', {'op': 'viewport', 'w': 2622, 'h': 1206, 'junk': 'dropped'})
+assert status == 200 and data['viewport'] == {'w': 2622, 'h': 1206, 'applied': True}, (status, data)
+assert native_requests == [{'op': 'viewport', 'w': 2622, 'h': 1206, 'token': TOKEN}], native_requests
+for ok in ({'w': 200, 'h': 200}, {'w': 8192, 'h': 4096}, {'w': 3000, 'h': 1000}, {'w': 1000, 'h': 3000}):
+    status, data = post('/input', {'op': 'viewport', **ok})
+    assert status == 200, (ok, status, data)
+for bad in ({'w': 199, 'h': 500}, {'w': 8193, 'h': 4000}, {'w': 3001, 'h': 1000}, {'w': 1000, 'h': 3001}, {'w': '2622', 'h': 1206}, {'w': 2622.5, 'h': 1206},
+            {'w': True, 'h': 500}, {'w': None, 'h': 500}, {'w': 800}, {}):
+    native_requests.clear()
+    status, data = post('/input', {'op': 'viewport', **bad})
+    assert status == 400 and 'error' in data and not native_requests, (bad, status, data)
+status, data = post('/input', {'op': 'viewport', 'w': 1234, 'h': 700})   # the game says "viewport needs full mode": 200, ignored
+assert status == 200 and data['ok'] is False and data['ignored'] is True and data['viewport']['applied'] is False, (status, data)
+status, data = post('/input', {'op': 'viewport', 'w': 2622, 'h': 1206}, token='b' * 64)
+assert status == 403, status
+status, data = post('/input', {'op': 'viewport', 'w': 2622, 'h': 1206}, headers={'Origin': 'https://evil.example'})
+assert status == 403, status
+print('PASS: viewport op passthrough (validation 200..8192 / aspect 1:3..3:1, only w/h forwarded, game error ignored, auth/origin)')
 sys.stdout.flush()
 os._exit(0)   # daemon server threads still hold sockets: skip interpreter teardown (it can abort on a stderr lock)

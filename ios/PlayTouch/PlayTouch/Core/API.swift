@@ -33,9 +33,12 @@ struct HostStatus: Decodable {
     var height: Double?
     var error: String?
     var keyboard: KeyboardState?   // 遊戲有文字框取得焦點時 active = true（舊 host 沒有這個欄位）
+    var window: PixelSize?         // Mac 上遊戲視窗內容區的大小（點）；full 模式才有
+    var drawable: PixelSize?       // 遊戲 Metal 畫布的像素大小（有人在看時才知道）
+    var encoded: PixelSize?        // 編碼出來的影像大小
 
     init() {}
-    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard }
+    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard, window, drawable, encoded }
     // host 的 windowReady 是數字（0/1），也可能是布林；兩種都要收，否則整個回覆解析失敗、觸控永遠不送
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
@@ -45,6 +48,9 @@ struct HostStatus: Decodable {
         height = try? c.decode(Double.self, forKey: .height)
         error = try? c.decode(String.self, forKey: .error)
         keyboard = try? c.decode(KeyboardState.self, forKey: .keyboard)
+        window = try? c.decode(PixelSize.self, forKey: .window)
+        drawable = try? c.decode(PixelSize.self, forKey: .drawable)
+        encoded = try? c.decode(PixelSize.self, forKey: .encoded)
     }
 }
 
@@ -164,6 +170,15 @@ final class PlayTouchAPI {
         struct Body: Encodable { var op = "text"; var insert: String?; var backspace: Int?; var submit: Bool? }
         let body = Body(insert: op.insert, backspace: op.backspace, submit: op.submit)
         let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(body)))
+        try check(data, http)
+        return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
+    }
+
+    /// POST /input，op = viewport：告訴 Mac 這支手機的畫面像素大小。minimal 模式的 host 會回 200 + ignored，不是錯誤。
+    @discardableResult
+    func viewport(_ v: ViewportSize) async throws -> HostStatus {
+        struct Body: Encodable { var op = "viewport"; var w: Int; var h: Int }
+        let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(Body(w: v.w, h: v.h))))
         try check(data, http)
         return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
     }

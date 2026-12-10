@@ -16,6 +16,8 @@ static NSTimeInterval lastInput;
 // Diagnostics only (deliveredEvents / maxSimultaneousTouches). Compiled into TouchBridgeFull.dylib only,
 // so the minimal build does not swizzle -[UIApplication sendEvent:] at all.
 static NSUInteger delivered, maxDelivered;
+extern NSDictionary *ptViewportApply(NSDictionary *req);   // Viewport.m: {"op":"viewport","w":px,"h":px}
+extern NSDictionary *ptViewportInfo(void);                 // Viewport.m: window / drawable / encoder sizes for status replies
 static void (*originalSendEvent)(id, SEL, UIEvent *);
 
 static void observeEvent(id self, SEL cmd, UIEvent *event) {
@@ -145,6 +147,13 @@ static void releaseAll(void) {
 
 static NSDictionary *handle(NSDictionary *req) {
     if (![req isKindOfClass:NSDictionary.class] || ![req[@"token"] isEqual:secret]) return @{@"error": @"unauthorized"};
+    if ([req[@"op"] isEqual:@"viewport"]) {   // needs neither the touch API nor a game window
+#ifdef PLAYTOUCH_FULL
+        return ptViewportApply(req);
+#else
+        return @{@"error": @"viewport needs full mode"};
+#endif
+    }
     Class cls = NSClassFromString(@"PTFakeMetaTouch");
     SEL sel = NSSelectorFromString(@"fakeTouchId:AtPoint:withTouchPhase:inWindow:onView:");
     if (![cls respondsToSelector:sel]) return @{@"error": @"PlayTools touch API unavailable"};
@@ -192,6 +201,7 @@ static NSDictionary *handle(NSDictionary *req) {
 #ifdef PLAYTOUCH_FULL
     reply[@"deliveredEvents"] = @(delivered);
     reply[@"maxSimultaneousTouches"] = @(maxDelivered);
+    [reply addEntriesFromDictionary:ptViewportInfo()];   // window (content points), drawable and encoded sizes, adapt flag
 #endif
     return reply;
 }

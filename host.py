@@ -146,6 +146,19 @@ def validate_text(req):
     return {'op': 'text', 'insert': insert, 'backspace': backspace, 'submit': submit}
 
 
+VIEWPORT_MIN, VIEWPORT_MAX, VIEWPORT_ASPECT = 200, 8192, 3   # px per side; aspect between 1:3 and 3:1
+
+
+def validate_viewport(req):
+    """{"op":"viewport","w":px,"h":px} -> only these keys are forwarded to the game."""
+    w, h = req.get('w'), req.get('h')
+    if type(w) is not int or type(h) is not int:
+        raise ValueError('Invalid viewport')
+    if not (VIEWPORT_MIN <= w <= VIEWPORT_MAX and VIEWPORT_MIN <= h <= VIEWPORT_MAX) or w > h * VIEWPORT_ASPECT or h > w * VIEWPORT_ASPECT:
+        raise ValueError('Viewport out of range')
+    return {'op': 'viewport', 'w': w, 'h': h}
+
+
 def native(req):
     with native_lock, socket.create_connection(('127.0.0.1', NATIVE_PORT), timeout=2) as conn:
         conn.sendall((json.dumps({**req, 'token': TOKEN}) + '\n').encode())
@@ -161,7 +174,7 @@ def native(req):
 
 def build_dylib():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-    sources = ['TouchBridge.m'] + (['FrameTap.m', 'Headless.m'] if FULL else [])
+    sources = ['TouchBridge.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
     dylib = BUILD / DYLIB_NAME
     newest = max((ROOT / name).stat().st_mtime for name in sources)
     if not dylib.exists() or dylib.stat().st_mtime < newest:
@@ -510,10 +523,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(count))
             if self.path == '/settings':
                 return self.reply(200, {'settings': apply_settings(req)})
-            if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive', 'text'):
+            if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive', 'text', 'viewport'):
                 raise ValueError('Invalid operation')
             if req['op'] == 'text':
                 req = validate_text(req)
+            if req['op'] == 'viewport':
+                req = validate_viewport(req)
+                result = native(req)
+                if 'error' in result:   # minimal mode ("viewport needs full mode") or a build without it: not an error for the client
+                    return self.reply(200, {'ok': False, 'ignored': True, 'error': result['error'], 'viewport': {'w': req['w'], 'h': req['h'], 'applied': False}})
+                return self.reply(200, result)
             result = native(req)
             return self.reply(400 if 'error' in result else 200, result)
         except (ValueError, OSError) as error:

@@ -1,0 +1,100 @@
+[
+ {
+  "name": "iPhone landscape 874x402 @3",
+  "w": 874,
+  "h": 402,
+  "scale": 3,
+  "expect": {
+   "w": 2622,
+   "h": 1206
+  }
+ },
+ {
+  "name": "same view in portrait order",
+  "w": 402,
+  "h": 874,
+  "scale": 3,
+  "expect": {
+   "w": 2622,
+   "h": 1206
+  }
+ },
+ {
+  "name": "iPhone portrait 390x844 @3 is reported landscape",
+  "w": 390,
+  "h": 844,
+  "scale": 3,
+  "expect": {
+   "w": 2532,
+   "h": 1170
+  }
+ },
+ {
+  "name": "iPad 1024x768 @2",
+  "w": 1024,
+  "h": 768,
+  "scale": 2,
+  "expect": {
+   "w": 2048,
+   "h": 1536
+  }
+ },
+ {
+  "name": "half points round",
+  "w": 667.5,
+  "h": 375,
+  "scale": 2,
+  "expect": {
+   "w": 1335,
+   "h": 750
+  }
+ },
+ {
+  "name": "too large is scaled down to 8192",
+  "w": 4000,
+  "h": 2000,
+  "scale": 3,
+  "expect": {
+   "w": 8192,
+   "h": 4096
+  }
+ },
+ {
+  "name": "exactly 3:1 is allowed",
+  "w": 600,
+  "h": 200,
+  "scale": 1,
+  "expect": {
+   "w": 600,
+   "h": 200
+  }
+ },
+ {
+  "name": "wider than 3:1 is refused",
+  "w": 1000,
+  "h": 200,
+  "scale": 1,
+  "expect": null
+ },
+ {
+  "name": "under 200 px is refused",
+  "w": 100,
+  "h": 100,
+  "scale": 1,
+  "expect": null
+ },
+ {
+  "name": "199 px short side is refused",
+  "w": 600,
+  "h": 199,
+  "scale": 1,
+  "expect": null
+ },
+ {
+  "name": "zero size is refused",
+  "w": 0,
+  "h": 0,
+  "scale": 3,
+  "expect": null
+ }
+]

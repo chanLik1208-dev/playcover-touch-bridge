@@ -31,7 +31,10 @@ field = {'active': True, 'text': 'hi'}
 
 
 def fake_native(req):
-    requests.append({'op': req.get('op'), 'events': req.get('events'), **({'text': {k: req[k] for k in ('insert', 'backspace', 'submit')}} if req.get('op') == 'text' else {})})
+    requests.append({'op': req.get('op'), 'events': req.get('events'), **({'text': {k: req[k] for k in ('insert', 'backspace', 'submit')}} if req.get('op') == 'text' else {}),
+                     **({'viewport': {'w': req['w'], 'h': req['h']}} if req.get('op') == 'viewport' else {})})
+    if req.get('op') == 'viewport':
+        return {'ok': True, 'viewport': {'w': req['w'], 'h': req['h'], 'applied': True}}
     if req.get('op') == 'text':
         if not field['active']:
             return {'error': 'No text field is focused'}
@@ -39,7 +42,7 @@ def fake_native(req):
         if req['submit']:
             field['active'] = False
     keyboard = {'active': field['active'], 'text': field['text'] if field['active'] else '', 'secure': False, 'keyboardType': 0, 'returnKeyType': 9}
-    return {'windowReady': 1, 'width': 1280, 'height': 720, 'keyboard': keyboard}   # windowReady is a number like the real bridge
+    return {'windowReady': 1, 'width': 1280, 'height': 720, 'keyboard': keyboard, 'window': {'w': 1280, 'h': 720}, 'drawable': {'w': 2560, 'h': 1440}, 'encoded': {'w': 960, 'h': 540}}   # windowReady is a number like the real bridge
 
 
 host.native = fake_native

@@ -26,6 +26,7 @@
 "Connecting to image…" = "正在連接畫面…";
 "Image not available yet" = "畫面還沒準備好";
 "Release touches" = "放開所有觸控";
+"Mac %@ · stream %@" = "Mac 視窗 %@ · 串流 %@";
 "Reconnect" = "重新連線";
 "Disconnect" = "中斷連線";
 "Hide" = "隱藏";

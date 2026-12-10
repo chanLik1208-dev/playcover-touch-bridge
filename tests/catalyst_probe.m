@@ -7,6 +7,9 @@
 // PROBE_KEYBOARD=1 (tests/run_keyboard_catalyst_test.sh): also shows two UITextFields, a plain one ("hi", email keyboard,
 // Go key) and a secure one, and reads commands on stdin: "focus plain" | "focus secure" | "resign" | "dump" |
 // "expect-secure <text>" | "quit". The secure field's text is never printed (only its length / a match flag).
+// PROBE_RESIZE=1 (tests/run_viewport_catalyst_test.sh): the view follows the window and the Metal layer's drawableSize follows the view
+// (like a Resizable PlayCover game), the scene allows any size from 200x150 up, and stdin takes "dump-window" (prints the UIWindow bounds,
+// the layer's drawableSize, the scale and the number of frames drawn at the current drawable size) and "quit".
 // A stand-in PTFakeMetaTouch class answers TouchBridge's "is the PlayTools touch API there" check (a real game has the real one).
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
@@ -45,12 +48,19 @@ static double gSeconds = 8;
     gSecure.borderStyle = UITextBorderStyleRoundedRect; gSecure.secureTextEntry = YES; gSecure.delegate = self;
     [self.view addSubview:gPlain]; [self.view addSubview:gSecure];
 }
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!getenv("PROBE_RESIZE")) return;
+    CGFloat scale = self.view.window.screen.scale ?: 2;
+    ((CAMetalLayer *)self.view.layer).drawableSize = CGSizeMake(round(self.view.bounds.size.width * scale), round(self.view.bounds.size.height * scale));
+}
 - (void)loadView {
     ProbeView *v = [[ProbeView alloc] initWithFrame:CGRectMake(0, 0, 320, 180)];
     CAMetalLayer *l = (CAMetalLayer *)v.layer;
     l.device = MTLCreateSystemDefaultDevice();
     l.pixelFormat = MTLPixelFormatBGRA8Unorm;
     l.drawableSize = CGSizeMake(1280, 720);
+    if (getenv("PROBE_RESIZE")) v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _queue = [l.device newCommandQueue];
     self.view = v;
 }
@@ -96,6 +106,10 @@ static UIWindow *gWindow;
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     UIWindowScene *ws = (UIWindowScene *)scene;
     self.window = gWindow = [[UIWindow alloc] initWithWindowScene:ws];
+    if (getenv("PROBE_RESIZE")) {
+        ws.sizeRestrictions.minimumSize = CGSizeMake(200, 150);
+        ws.sizeRestrictions.maximumSize = CGSizeMake(8000, 8000);
+    }
     self.window.rootViewController = [ProbeController new];
     [self.window makeKeyAndVisible];
     for (NSString *name in @[UISceneWillEnterForegroundNotification, UISceneDidActivateNotification, UISceneWillDeactivateNotification, UISceneDidEnterBackgroundNotification]) {
@@ -130,6 +144,10 @@ static void handleCommand(NSString *line) {
         printf("[probe] dump plain=%s returns=%d exit=%d primary=%d secureLen=%lu secureReturns=%d\n", gPlain.text.UTF8String, gPlainReturns, gPlainExit, gPlainPrimary, (unsigned long)gSecure.text.length, gSecureReturns);
     } else if ([cmd isEqual:@"expect-secure"]) {
         printf("[probe] secure_matches=%d\n", [gSecure.text isEqualToString:arg]);
+    } else if ([cmd isEqual:@"dump-window"]) {
+        CAMetalLayer *l = (CAMetalLayer *)gWindow.rootViewController.view.layer;
+        printf("[probe] dump-window uiw=%.1f uih=%.1f scale=%.1f drawablew=%.0f drawableh=%.0f\n", gWindow.bounds.size.width, gWindow.bounds.size.height,
+               gWindow.screen.scale, l.drawableSize.width, l.drawableSize.height);
     } else if ([cmd isEqual:@"quit"]) {
         exit(0);
     }
@@ -148,7 +166,7 @@ static void startCommandReader(void) {
 }
 
 int main(int argc, char **argv) {
-    if (getenv("PROBE_KEYBOARD")) startCommandReader();
+    if (getenv("PROBE_KEYBOARD") || getenv("PROBE_RESIZE")) startCommandReader();
     if (argc > 1) gSeconds = atof(argv[1]);
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, nil); }
 }

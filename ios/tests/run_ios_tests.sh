@@ -22,6 +22,7 @@ if command -v node >/dev/null; then
 else
   echo "skip: node not found, index.html hvcC check not run"
 fi
+if command -v node >/dev/null; then node ios/tests/viewport_check.mjs || status=1; fi   # index.html viewportPx (same vectors as Viewport.pixels)
 if command -v node >/dev/null; then node ios/tests/textdiff_check.mjs || status=1; fi   # index.html remote-keyboard diff (same vectors as TextDiff)
 
 ./build/frametap_server $TOKEN 40 2>build/frametap_server.log &
@@ -56,6 +57,7 @@ check(len(moves) == 1 and abs(moves[0]['x'] - 0.15) < 1e-9, 'five queued moves c
 check(all(set(e) == {'id', 'phase', 'x', 'y'} for e in events), 'event JSON has exactly id/phase/x/y')
 check(any(r['op'] in ('status', 'keepalive') for r in full), 'status polling reached host')
 check(full[-1]['op'] == 'reset', 'host saw reset on pause/shutdown')
+check([r['viewport'] for r in full if r['op'] == 'viewport'] == [{'w': 2622, 'h': 1206}, {'w': 1170, 'h': 540}], 'host saw the viewport once connected (2622x1206) and, after two quick changes, only the last one (1170x540)')
 texts = [r['text'] for r in full if r['op'] == 'text']
 check(texts == [{'insert': 'ey', 'backspace': 1, 'submit': False}, {'insert': '', 'backspace': 0, 'submit': True}, {'insert': 'late', 'backspace': 0, 'submit': False}], 'host saw the text ops in order, normalized (hi -> hey: backspace 1 + insert "ey"; submit; late)')
 mn = json.load(open('build/ios_record_min.json')) if __import__('os').path.exists('build/ios_record_min.json') else []

@@ -51,6 +51,13 @@ final class PlayViewController: UIViewController {
         wireSession()
     }
 
+    // 自適應畫面：全螢幕繪製，所以用整個 view 的 bounds（不扣安全區）× 螢幕 scale，旋轉 / 大小改變時重新回報
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let scale = view.window?.screen.scale ?? view.traitCollection.displayScale
+        session.setViewport(Viewport.pixels(size: view.bounds.size, scale: scale))
+    }
+
     // MARK: 遠端鍵盤：遊戲的文字框取得焦點時自動叫出 iPhone 鍵盤（覆蓋在畫面上，預覽列在鍵盤上方）
     private func buildKeyboard() {
         keyboard = RemoteKeyboard(session: session)

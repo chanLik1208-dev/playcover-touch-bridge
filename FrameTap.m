@@ -22,6 +22,9 @@
 //   host -> dylib control lines (JSON, any subset of keys):
 //       {"fps":60,"bitrate":4000000,"maxWidth":960}   {"keyframe":true}   {"active":true|false}
 //       {"codec":"h264"|"hevc"}   (recreates the encoder session; next frame is a keyframe preceded by a new config)
+//   The output size follows the game's drawable: when the drawable (and so the scaled output) changes size, e.g. because
+//   Viewport.m resized the window to a new aspect, the encoder session is recreated at the new size and the next frame is
+//   a keyframe preceded by a new config packet (clients must reconfigure their decoder on every config packet).
 //
 // Nothing happens (no extra drawable work, framebufferOnly untouched) while no client is connected
 // or while the client has said {"active":false}.
@@ -39,6 +42,7 @@
 #import <objc/runtime.h>
 #import <os/lock.h>
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -72,6 +76,7 @@ static _Atomic int gInFlight, gClientCount;
 static _Atomic long gPendingBytes;
 static _Atomic uint64_t gNextCapture, gT0;
 static _Atomic bool gDeepHooks;
+static _Atomic int gTargetW, gTargetH;               // output size of the most recent capture; frames of an older size are dropped
 static dispatch_queue_t gEncodeQueue, gSendQueue, gPrepQueue;
 
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;   // guards the items below
@@ -311,6 +316,8 @@ static BOOL ftEnsureSession(int w, int h) {
 
 static void ftEncode(CVPixelBufferRef pb, uint64_t ptsUs) {
     int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+    // A frame that was captured at the previous size, still in flight after a resize, must not re-create the old session.
+    if (w != atomic_load(&gTargetW) || h != atomic_load(&gTargetH)) { atomic_fetch_sub(&gInFlight, 1); return; }
     if (!atomic_load(&gStreaming) || !ftEnsureSession(w, h)) { atomic_fetch_sub(&gInFlight, 1); return; }
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
@@ -435,6 +442,7 @@ static void ftCapture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<
     int sw = (int)src.width, sh = (int)src.height, maxW = atomic_load(&gMaxWidth);
     double scale = sw > maxW ? (double)maxW / sw : 1.0;
     int ow = MAX(2, ((int)(sw * scale)) & ~1), oh = MAX(2, ((int)(sh * scale)) & ~1);
+    atomic_store(&gTargetW, ow); atomic_store(&gTargetH, oh);
 
     CVPixelBufferPoolRef pool = ftPoolRetained(ow, oh);
     if (!pool) return;
@@ -594,6 +602,17 @@ static id hNextDrawable(CAMetalLayer *self, SEL c) {
     return d;
 }
 
+// Sizes for the status reply (read on the main thread by Viewport.m): the main layer's drawable and the encoder output.
+// The drawable is only known while somebody is watching (the layer is only tracked while streaming); 0 otherwise.
+NSDictionary *ftSizeInfo(void) {
+    os_unfair_lock_lock(&gLock);
+    CAMetalLayer *layer = gMainLayer;
+    os_unfair_lock_unlock(&gLock);
+    CGSize d = (layer && atomic_load(&gStreaming)) ? layer.drawableSize : CGSizeMake(0, 0);
+    return @{@"drawable": @{@"w": @((int)d.width), @"h": @((int)d.height)},
+             @"encoded": @{@"w": @(atomic_load(&gTargetW)), @"h": @(atomic_load(&gTargetH))}};
+}
+
 // ---- loopback server -------------------------------------------------------------------------
 static BOOL ftTokenEqual(NSString *a, NSString *b) {   // constant time
     NSData *x = [a dataUsingEncoding:NSUTF8StringEncoding], *y = [b dataUsingEncoding:NSUTF8StringEncoding];
@@ -673,18 +692,29 @@ static void ftServeClient(int fd) {
 }
 
 static void ftServer(void) {
-    int server = socket(AF_INET, SOCK_STREAM, 0), yes = 1;
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr = {.sin_len = sizeof(addr), .sin_family = AF_INET, .sin_port = htons(FT_PORT)};
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    if (bind(server, (void *)&addr, sizeof(addr)) || listen(server, 4)) { FTLOG("cannot listen on loopback:%d", FT_PORT); close(server); return; }
-    FTLOG("frame stream listening on loopback:%d", FT_PORT);
-    while (1) {
-        int client = accept(server, NULL, NULL);
-        if (client < 0) break;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ ftServeClient(client); });
+    int port = FT_PORT;   // PLAYTOUCH_VIDEO_PORT lets tests use a private port; host.py always uses the default
+    const char *override = getenv("PLAYTOUCH_VIDEO_PORT");
+    if (override && atoi(override) >= 1024 && atoi(override) <= 65535) port = atoi(override);
+    for (;;) {   // re-created if the descriptor disappears: in a Mac Catalyst app started from a shell it can be closed during UIKit startup (accept: EBADF), as TouchBridge.m also sees
+        int server = socket(AF_INET, SOCK_STREAM, 0), yes = 1;
+        setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr = {.sin_len = sizeof(addr), .sin_family = AF_INET, .sin_port = htons(port)};
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (bind(server, (void *)&addr, sizeof(addr)) || listen(server, 4)) { FTLOG("cannot listen on loopback:%d", port); close(server); return; }
+        FTLOG("frame stream listening on loopback:%d", port);
+        int failure = 0;
+        while (1) {
+            int client = accept(server, NULL, NULL);
+            if (client < 0) {
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                failure = errno;
+                break;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ ftServeClient(client); });
+        }
+        if (failure != EBADF && failure != ENOTSOCK) { close(server); return; }   // never close a descriptor number that may now belong to someone else
+        sleep(1);
     }
-    close(server);
 }
 
 // ---- entry point -----------------------------------------------------------------------------

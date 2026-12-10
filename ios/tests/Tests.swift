@@ -140,8 +140,28 @@ func unitTests() {
     let p = ContentRect.normalize(CGPoint(x: r.minX + r.width / 4, y: r.minY + r.height * 0.75), in: r)
     check(p.x == 0.25 && p.y == 0.75, "touch maps through the content rect")
     check(ContentRect.normalize(CGPoint(x: -50, y: 5000), in: r) == (0, 1), "positions clamp to 0..1")
+    viewportTests()
     textTests()
     daemonTests()
+}
+
+// 自適應畫面：ios/tests/viewport_vectors.json 是和 index.html `viewportPx` 共用的測試向量（node 端見 viewport_check.mjs）
+func viewportTests() {
+    struct Vector: Decodable { var name: String; var w: Double; var h: Double; var scale: Double; var expect: ViewportSize? }
+    extension_check: do {
+        guard let data = FileManager.default.contents(atPath: "ios/tests/viewport_vectors.json"), let vectors = try? JSONDecoder().decode([Vector].self, from: data) else {
+            check(false, "viewport vectors load (run from the project root)"); break extension_check
+        }
+        for v in vectors {
+            let got = Viewport.pixels(size: CGSize(width: v.w, height: v.h), scale: CGFloat(v.scale))
+            check(got == v.expect, "viewport: \(v.name) -> \(got.map { "\($0.w)x\($0.h)" } ?? "nil")")
+        }
+        check(vectors.count >= 10, "viewport vectors: \(vectors.count) cases")
+    }
+    let st = try! JSONDecoder().decode(HostStatus.self, from: Data(#"{"ok":true,"windowReady":1,"window":{"w":1470,"h":676},"drawable":{"w":3820,"h":1756},"encoded":{"w":640,"h":294}}"#.utf8))
+    check(st.window == PixelSize(w: 1470, h: 676) && st.drawable?.text == "3820×1756" && st.encoded?.h == 294, "HostStatus decodes window / drawable / encoded sizes")
+    let older = try! JSONDecoder().decode(HostStatus.self, from: Data(#"{"windowReady":1,"width":1,"height":1}"#.utf8))
+    check(older.window == nil && older.drawable == nil && older.encoded == nil, "an older host without the sizes decodes to nil")
 }
 
 // 文字 diff（和 index.html 的 kbDiff 用同一組向量，見 ios/tests/textdiff_check.mjs）
@@ -194,9 +214,11 @@ final class RealEncoder {
     private var session: VTCompressionSession?
     private let codec: VideoCodec
     private var annexParams = Data()
+    private let width: Int, height: Int
 
     init(codec: VideoCodec, width: Int = 640, height: Int = 360) {
         self.codec = codec
+        self.width = width; self.height = height
         let type: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: type, encoderSpecification: nil, imageBufferAttributes: nil,
                                    compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &session)
@@ -212,12 +234,12 @@ final class RealEncoder {
         let colours: [(UInt8, UInt8, UInt8)] = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
         for i in 0..<frames {
             var pb: CVPixelBuffer?
-            CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA, nil, &pb)
+            CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &pb)
             guard let pb else { continue }
             CVPixelBufferLockBaseAddress(pb, [])
             let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
             let c = colours[(i / 5) % 3]
-            for px in 0..<(640 * 360) { base[px * 4] = c.2; base[px * 4 + 1] = c.1; base[px * 4 + 2] = c.0; base[px * 4 + 3] = 255 }
+            for px in 0..<(width * height) { base[px * 4] = c.2; base[px * 4 + 1] = c.1; base[px * 4 + 2] = c.0; base[px * 4 + 3] = 255 }
             CVPixelBufferUnlockBaseAddress(pb, [])
             VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: CMTime(value: Int64(i) * 16667, timescale: 1_000_000),
                                             duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [self] status, _, sb in
@@ -325,6 +347,22 @@ func codecTests() -> [String: Data] {
         for pk in enc.packets.prefix(4) { for p in try! np.feed(pk) { notReady.handle(p) } }
         check(asked >= 1, "\(codec.name): display not ready -> delta dropped and keyframe requested")
     }
+    // 解析度 / 長寬比在串流途中改變（自適應畫面）：新的 config + 關鍵幀 -> 新的格式描述，之後的樣本都是新尺寸
+    for codec in [VideoCodec.h264, .hevc] {
+        let wide = RealEncoder(codec: codec, width: 640, height: 272), tall = RealEncoder(codec: codec, width: 360, height: 640)
+        wide.run(frames: 12); tall.run(frames: 12)
+        var parser = PacketParser()
+        let assembler = VideoAssembler()
+        var formats: [(Int32, Int32)] = [], sampleDims: [(Int32, Int32)] = [], keyReq = 0
+        assembler.onFormat = { let d = CMVideoFormatDescriptionGetDimensions($0); formats.append((d.width, d.height)) }
+        assembler.onSample = { sb in let d = CMVideoFormatDescriptionGetDimensions(CMSampleBufferGetFormatDescription(sb)!); sampleDims.append((d.width, d.height)) }
+        assembler.onNeedKeyframe = { keyReq += 1 }
+        for pk in wide.packets + tall.packets { for p in try! parser.feed(pk) { assembler.handle(p) } }
+        check(formats.count == 2 && formats[0] == (640, 272) && formats[1] == (360, 640), "\(codec.name): resolution change -> onFormat reports 640x272 then 360x640 (\(formats))")
+        check(sampleDims.count == 24 && keyReq == 0 && sampleDims.prefix(12).allSatisfy { $0 == (640, 272) } && sampleDims.suffix(12).allSatisfy { $0 == (360, 640) }, "\(codec.name): all 24 samples enqueued, 12 per size, in order, no keyframe request")
+        let rect = ContentRect.fit(aspect: 360.0 / 640.0, in: CGRect(x: 0, y: 0, width: 2622, height: 1206))
+        check(abs(rect.width / rect.height - 360.0 / 640.0) < 1e-9 && ContentRect.normalize(CGPoint(x: rect.midX, y: rect.midY), in: rect) == (0.5, 0.5), "\(codec.name): touch mapping follows the new content rect")
+    }
     // 舊格式（沒有 codec byte）的 H.264 config 仍可解析
     if let h = configs["h264"] {
         let legacy = Data(h.dropFirst())
@@ -371,9 +409,11 @@ func liveFull(_ urlText: String) async {
     session.onFatal = { box.fatal = $0 }
     session.onStatus = { box.status = $0 }
     session.onKeyboard = { k in box.lock.lock(); box.keyboard = k; if box.keyboardSeen.last != k { box.keyboardSeen.append(k) }; box.lock.unlock() }
+    session.setViewport(Viewport.pixels(size: CGSize(width: 874, height: 402), scale: 3))   // set before connecting: sent once connected
     session.start()
     try? await Task.sleep(nanoseconds: 3_000_000_000)
     check(box.mode == "full" && box.fatal == nil, "PlaySession detects full mode (status: \(box.status))")
+    check(session.summary().contains("Mac 1280×720") && session.summary().contains("stream 960×540"), "overlay summary shows the host's window and stream size: \(session.summary().replacingOccurrences(of: "\n", with: " | "))")
     check(box.samples > 60, "PlaySession received \(box.samples) video samples in ~3 s")
     check(abs(box.aspect - 16.0 / 9.0) < 0.02, "aspect from the stream format description (\(box.aspect))")
     let h264frames = decoder.snapshot
@@ -403,6 +443,11 @@ func liveFull(_ urlText: String) async {
     session.sendText([TextOp(insert: "late")])   // 沒有文字框了：host 回 400，只會顯示在狀態列，不能弄壞連線
     try? await Task.sleep(nanoseconds: 1_200_000_000)
     check(session.connected && box.fatal == nil, "a text op with no focused field is a soft error, the session stays connected")
+
+    // 自適應畫面：旋轉 / 大小改變時連續回報，250 ms 內合併成最後一個（host 只會收到 2622x1206 和最後的 1170x540）
+    session.setViewport(Viewport.pixels(size: CGSize(width: 600, height: 300), scale: 2))
+    session.setViewport(Viewport.pixels(size: CGSize(width: 585, height: 270), scale: 2))
+    try? await Task.sleep(nanoseconds: 1_600_000_000)
 
     // codec 切換：POST /settings → 新 config + 關鍵幀
     let before = box.samples

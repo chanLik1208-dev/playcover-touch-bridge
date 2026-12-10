@@ -169,6 +169,12 @@ int main(int argc, char **argv) {
             pump(20, nil);
             return 0;
         }
+        if (argc > 1 && !strcmp(argv[1], "--screen")) {   // helper for tests/run_viewport_catalyst_test.sh: main screen visible area, top-left origin like the window server
+            NSScreen *main = NSScreen.screens.firstObject;
+            NSRect f = main.frame, v = main.visibleFrame;
+            printf("screen frame %.0fx%.0f visible %.0f,%.0f %.0fx%.0f\n", f.size.width, f.size.height, v.origin.x - f.origin.x, f.origin.y + f.size.height - (v.origin.y + v.size.height), v.size.width, v.size.height);
+            return 0;
+        }
         if (argc > 2 && !strcmp(argv[1], "--list-windows")) {   // helper for the Catalyst test: windows of a pid as seen by the window server
             int pid = atoi(argv[2]);
             NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID));

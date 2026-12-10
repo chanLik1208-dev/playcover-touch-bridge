@@ -33,6 +33,10 @@ final class PlaySession {
     private(set) var displayFPS = 0
     private(set) var statusText = ""
     private(set) var settings: StreamSettings?
+    private(set) var hostSizes: HostStatus?             // 最近一次 status 的 window / drawable / encoded（只用來顯示）
+    private(set) var viewport: ViewportSize?            // 這支手機的畫面像素（UI 層回報）
+    private var viewportSent: ViewportSize?             // host 已經收到的那一個
+    private var viewportTask: Task<Void, Never>?
 
     private var textQueue: [TextOp] = []
     private var textSending = false
@@ -64,6 +68,8 @@ final class PlaySession {
     func pause() async {
         tasks.forEach { $0.cancel() }
         tasks = []
+        viewportTask?.cancel()
+        viewportSent = nil   // 重新連線後再送一次
         clearLocal()
         connected = false
         textQueue.removeAll()
@@ -135,7 +141,9 @@ final class PlaySession {
                 if s.windowReady != true { throw APIError.http(0, NSLocalizedString("Open the game window on the Mac", comment: "")) }
                 if mode == .minimal, let w = s.width, let h = s.height, h > 0 { onAspect?(w / h) }
                 connected = true
+                hostSizes = s
                 publishKeyboard(s.keyboard ?? .inactive)
+                await pushViewport()
                 if active.isEmpty { setStatus(summary()) }
             } catch {
                 if Task.isCancelled { return }
@@ -158,7 +166,36 @@ final class PlaySession {
     }
 
     func summary() -> String {
-        "\(displayFPS)/\(targetFPS) fps · \(streamWidth) px"
+        var text = "\(displayFPS)/\(targetFPS) fps · \(streamWidth) px"
+        if let w = hostSizes?.window {   // full 模式：Mac 視窗 → 串流尺寸，方便看自適應有沒有生效
+            text += "\n" + String(format: NSLocalizedString("Mac %@ · stream %@", comment: ""), w.text, hostSizes?.encoded?.text ?? "?")
+        }
+        return text
+    }
+
+    // MARK: 自適應畫面
+    /// UI 層在 bounds / 旋轉改變時呼叫（`Viewport.pixels` 算好的值）。相同的值不重送；連續變動 250 ms 內合併成最後一個。
+    func setViewport(_ v: ViewportSize?) {
+        guard v != viewport else { return }
+        viewport = v
+        viewportTask?.cancel()
+        viewportTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { return }
+            await self?.pushViewport()
+        }
+    }
+
+    /// 還沒連上就先不送（連上之後 pollLoop 會補送）；網路失敗下一輪再試，host 明確拒絕（4xx）就不重試。
+    private func pushViewport() async {
+        guard connected, let v = viewport, v != viewportSent else { return }
+        do {
+            try await api.viewport(v)
+            viewportSent = v
+        } catch {
+            if Task.isCancelled || handle(error) { return }
+            if case APIError.http(let code, _) = error, (400..<500).contains(code) { viewportSent = v }
+        }
     }
 
     /// 目前串流設定（含 codec）。
