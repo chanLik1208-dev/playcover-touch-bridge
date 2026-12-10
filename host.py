@@ -8,6 +8,7 @@ PLAYTOUCH_INJECT selects what is injected into the game process (one switch for 
 PLAYTOUCH_HEADLESS (default 1, full mode only): Headless.m makes the game window invisible on the Mac (alpha 0, no
 Dock icon / Cmd-Tab entry, no mouse capture) while the game keeps rendering. PLAYTOUCH_HEADLESS=0 shows it normally.
 """
+import atexit
 import hmac
 import http.server
 import json
@@ -36,6 +37,7 @@ LAN_IP = '127.0.0.1'
 PORT = 19470
 NATIVE_PORT = 19471
 VIDEO_PORT = 19472   # FrameTap stream inside the game (full mode)
+AUDIO_PORT = int(os.environ.get('PLAYTOUCH_AUDIO_PORT', '19473'))   # build/audio (Audio.swift) listens here, loopback only
 INJECT = os.environ.get('PLAYTOUCH_INJECT', 'minimal').strip().lower()
 if INJECT not in ('minimal', 'full'):
     raise SystemExit('PLAYTOUCH_INJECT 只能是 minimal 或 full')
@@ -90,7 +92,7 @@ def validate_settings(value):
         raise ValueError('Codec must be h264 or hevc')
     if any(type(value[key]) is not int for key in ('fps', 'width', 'quality', 'bitrate')) or type(value['showTouches']) is not bool:
         raise ValueError('Invalid setting types')
-    if value['fps'] not in FPS_CHOICES or value['width'] not in WIDTHS or value['bitrate'] not in BITRATES or not 20 <= value['quality'] <= 90:
+    if value['fps'] not in FPS_CHOICES or value['width'] not in WIDTHS or not 0 <= value['bitrate'] <= 50 or not 20 <= value['quality'] <= 90:
         raise ValueError('FPS, resolution, bitrate, or quality outside the available choices')
     return value.copy()
 
@@ -135,6 +137,10 @@ def save_settings(wanted):
 
 def apply_settings(value):
     global stream_settings, applied_settings
+    auto = False
+    if isinstance(value, dict) and 'auto' in value:   # {"auto": true}: the client's adaptive-quality controller; applied now, but not saved
+        value = dict(value)
+        auto = value.pop('auto') is True
     if isinstance(value, dict) and 'codec' not in value:
         value = {**value, 'codec': stream_settings['codec']}   # a client that does not send the codec keeps the current one
     wanted = validate_settings(value)
@@ -142,7 +148,8 @@ def apply_settings(value):
         with settings_lock:
             stream.send(native_params(wanted))
             stream_settings = applied_settings = wanted
-            save_settings(wanted)
+            if not auto:
+                save_settings(wanted)
         ensure_display()
         return wanted
     if wanted['fps'] not in JPEG_FPS or wanted['width'] not in JPEG_WIDTHS:
@@ -352,6 +359,7 @@ def collect_stats():
     return {'inject': INJECT, 'uptimeS': round(now - STARTED), 'settings': stream_settings, 'virtualDisplay': virtual, **notice_fields(),
             'host': {'viewers': len(stream.viewers), 'relayFps': stream.fps(), 'relayKbps': stream.kbps(), 'packets': stream.count, 'keyframes': stream.keys,
                      'streamError': stream.error if FULL else capture_error},
+            'audio': {'viewers': len(audio.viewers), 'kbps': audio.kbps(), 'error': audio.error, 'macMuted': mute['saved'] is not None},
             'game': game, 'clients': clients}
 
 
@@ -393,6 +401,12 @@ def build_capture():
         subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-O', '-target', 'arm64-apple-macos14.0', str(ROOT / 'Capture.swift'), '-o', str(capture)], check=True)
 
 
+def build_audio():
+    helper = BUILD / 'audio'
+    if not helper.exists() or helper.stat().st_mtime < (ROOT / 'Audio.swift').stat().st_mtime:
+        subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-O', '-target', 'arm64-apple-macos14.0', str(ROOT / 'Audio.swift'), '-o', str(helper)], check=True)
+
+
 def build_virtualdisplay():
     helper = BUILD / 'virtualdisplay'
     sources = [ROOT / 'VirtualDisplay.swift', ROOT / 'VirtualDisplayPrivate.h']
@@ -403,6 +417,10 @@ def build_virtualdisplay():
 def build():
     BUILD.mkdir(exist_ok=True)
     build_dylib()
+    try:
+        build_audio()   # game audio -> iPhone is optional: a failed build only switches it off
+    except (subprocess.CalledProcessError, OSError) as error:
+        print('音訊輔助程式編譯失敗，手機不會有遊戲聲音：' + str(error), flush=True)
     if FULL:
         build_virtualdisplay()
     else:
@@ -566,6 +584,260 @@ class NativeStream:
 stream = NativeStream()
 
 
+class AudioViewer:
+    """One client on /audio: a small bounded queue (old audio is worthless, so overflow drops the oldest packets, never the config)."""
+    MAX_BYTES = 150_000
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.items = deque()
+        self.size = 0
+
+    def push(self, packet, config=False):
+        with self.cond:
+            self.items.append((config, packet))
+            self.size += len(packet)
+            while self.size > self.MAX_BYTES:
+                for index, (is_config, old) in enumerate(self.items):
+                    if not is_config:
+                        del self.items[index]
+                        self.size -= len(old)
+                        break
+                else:
+                    break
+            self.cond.notify()
+
+    def get(self, timeout):
+        with self.cond:
+            if not self.items:
+                self.cond.wait(timeout)
+            if not self.items:
+                return None
+            _, packet = self.items.popleft()
+            self.size -= len(packet)
+            return packet
+
+
+class AudioRelay:
+    """Runs build/audio (ScreenCaptureKit, only the game's app audio) while at least one client listens on /audio, and relays its packets
+    unchanged ([u32 length][u8 type][u64 pts][payload]; pts = microseconds on CLOCK_UPTIME_RAW, i.e. video capture time = ptsBaseUs + video pts)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.viewers = set()
+        self.config = None
+        self.error = ''
+        self.process = None
+        self.thread = None
+        self.byte_times = deque(maxlen=2000)
+
+    @property
+    def available(self):
+        return (BUILD / 'audio').exists()
+
+    def add_viewer(self):
+        viewer = AudioViewer()
+        with self.lock:
+            if self.config:
+                viewer.push(self.config, config=True)
+            self.viewers.add(viewer)
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread.start()
+        return viewer
+
+    def remove_viewer(self, viewer):
+        with self.lock:
+            self.viewers.discard(viewer)
+
+    def kbps(self):
+        now = time.monotonic()
+        recent = [n for t, n in list(self.byte_times) if now - t < 2]
+        return round(sum(recent) * 8 / 1000 / 2)
+
+    def game_pid(self):
+        pid = startup_status.get('pid')
+        if not pid:
+            try:
+                pid = native({'op': 'status'}).get('pid')
+            except (OSError, ValueError):
+                pid = None
+        return int(pid) if pid else 0
+
+    def stop_process(self):
+        process, self.process = self.process, None
+        if process and process.poll() is None:
+            try:
+                process.stdin.close()   # the helper exits when its stdin closes
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+
+    def run(self):
+        failures = 0
+        while True:
+            with self.lock:
+                if not self.viewers:
+                    self.config = None
+                    break
+            pid = self.game_pid()
+            if not pid:
+                self.error = 'game process not found'
+                time.sleep(1)
+                continue
+            log = open(BUILD / 'audio.log', 'ab')
+            try:
+                self.process = subprocess.Popen([str(BUILD / 'audio'), 'serve', str(pid), str(AUDIO_PORT)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                stderr=log, env={**os.environ, 'PLAYTOUCH_TOKEN': TOKEN})
+            except OSError as error:
+                self.error = str(error)
+                time.sleep(2)
+                continue
+            started = time.monotonic()
+            try:
+                conn = None
+                for _ in range(100):   # the helper first looks for the game's app (up to 60 s), then listens
+                    if self.process.poll() is not None:
+                        raise OSError('audio helper exited (%s); see build/audio.log - it needs the Screen Recording permission' % self.process.returncode)
+                    try:
+                        conn = socket.create_connection(('127.0.0.1', AUDIO_PORT), timeout=1)
+                        break
+                    except OSError:
+                        time.sleep(.3)
+                if conn is None:
+                    raise OSError('audio helper did not start listening')
+                with conn:
+                    conn.settimeout(2)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.sendall((json.dumps({'token': TOKEN}) + '\n').encode())
+                    self.error = ''
+                    while True:
+                        header = self.recv_exact(conn, 4, idle=True)
+                        if header is None:   # the game is silent: re-check that someone still listens
+                            with self.lock:
+                                if not self.viewers:
+                                    break
+                            continue
+                        size, = struct.unpack('!I', header)
+                        if not 9 <= size <= 100_000:
+                            raise ValueError('Invalid audio packet size')
+                        body = self.recv_exact(conn, size)
+                        self.publish(body[0], header + body)
+                        failures = 0
+            except (OSError, EOFError, ValueError) as error:
+                self.error = str(error) or error.__class__.__name__
+                failures += 1
+            finally:
+                self.stop_process()
+            if time.monotonic() - started < 3:   # failing at once (no permission, no such app): back off instead of spinning
+                time.sleep(min(5, 1 + failures))
+        self.stop_process()
+
+    @staticmethod
+    def recv_exact(conn, count, idle=False):
+        """Exactly `count` bytes; with idle=True a timeout before the first byte returns None (socket timeouts are safe to retry on a raw socket)."""
+        data = bytearray()
+        while len(data) < count:
+            try:
+                block = conn.recv(count - len(data))
+            except socket.timeout:
+                if idle and not data:
+                    return None
+                continue
+            if not block:
+                raise EOFError('Audio helper closed the connection')
+            data.extend(block)
+        return bytes(data)
+
+    def publish(self, ptype, packet):
+        self.byte_times.append((time.monotonic(), len(packet)))
+        if ptype == 0:
+            self.config = packet
+        with self.lock:
+            viewers = list(self.viewers)
+        for viewer in viewers:
+            viewer.push(packet, config=ptype == 0)
+
+
+audio = AudioRelay()
+
+
+# ---- "Mac mute": keep the Mac quiet while the phone plays the game. A lease: the client re-asserts it every few seconds, so a client that
+# disappears (crash, Wi-Fi) cannot leave the Mac muted. The previous state is restored on unmute, lease expiry and host exit.
+MUTE_LEASE = 15
+mute_lock = threading.Lock()
+mute = {'saved': None, 'until': 0.0, 'thread': None}
+
+
+def audio_output(*args):
+    try:
+        out = subprocess.run([str(BUILD / 'audio'), 'output', *args], capture_output=True, text=True, timeout=5)
+        return json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def osascript(code):
+    try:
+        return subprocess.run(['osascript', '-e', code], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def mac_mute_on():
+    if mute['saved'] is None:
+        state = audio_output('get')
+        if state and state.get('canMute'):
+            mute['saved'] = {'how': 'mute', 'muted': bool(state.get('muted'))}
+            audio_output('set', '1', '-')
+        elif state and state.get('canVolume') and state.get('volume') is not None:
+            mute['saved'] = {'how': 'volume', 'volume': state['volume']}
+            audio_output('set', '-', '0')
+        else:   # an output without mute / volume controls over CoreAudio: let the system's own scripting try
+            was = osascript('output muted of (get volume settings)') == 'true'
+            mute['saved'] = {'how': 'osa', 'muted': was}
+            osascript('set volume with output muted')
+    mute['until'] = time.monotonic() + MUTE_LEASE
+    if mute['thread'] is None or not mute['thread'].is_alive():
+        mute['thread'] = threading.Thread(target=mute_watchdog, daemon=True)
+        mute['thread'].start()
+
+
+def mac_mute_off():
+    saved, mute['saved'] = mute['saved'], None
+    if not saved:
+        return
+    if saved['how'] == 'mute':
+        audio_output('set', '1' if saved['muted'] else '0', '-')
+    elif saved['how'] == 'volume':
+        audio_output('set', '-', '%.4f' % saved['volume'])
+    else:
+        osascript('set volume %s output muted' % ('with' if saved['muted'] else 'without'))
+
+
+def set_mac_mute(on):
+    with mute_lock:
+        mac_mute_on() if on else mac_mute_off()
+        return mute['saved'] is not None
+
+
+def mute_watchdog():
+    while True:
+        time.sleep(2)
+        with mute_lock:
+            if mute['saved'] is None:
+                return
+            if time.monotonic() > mute['until']:
+                mac_mute_off()
+                return
+
+
+atexit.register(lambda: set_mac_mute(False))
+
+
 def read_exact(stream, count):
     result = bytearray()
     while len(result) < count:
@@ -641,9 +913,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         authenticated = self.valid_token(self.headers.get('X-PlayTouch-Token'))
         if url.path == '/settings' and authenticated:
-            return self.reply(200, {'settings': stream_settings, 'applied': applied_settings, 'inject': INJECT})
+            return self.reply(200, {'settings': stream_settings, 'applied': applied_settings, 'inject': INJECT, 'audio': audio.available})
         if url.path == '/stream' and authenticated:
             return self.relay_stream()
+        if url.path == '/audio' and authenticated:
+            return self.relay_audio()
         if url.path in ('/frame', '/video') and FULL and (authenticated or self.valid_token(parse_qs(url.query).get('token', [''])[0])):
             start_screen_capture()   # JPEG fallback for browsers without WebCodecs
         if url.path == '/frame' and authenticated:
@@ -730,8 +1004,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stream.remove_viewer(viewer)
         self.close_connection = True
 
+    def relay_audio(self):
+        # Same chunked framing as /stream: each chunk is one packet (config first). 404 when the helper could not be built.
+        if not audio.available:
+            return self.reply(404, {'error': 'Audio needs the build/audio helper (Audio.swift)'})
+        viewer = audio.add_viewer()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            while True:
+                packet = viewer.get(5) or KEEPALIVE
+                self.wfile.write(b'%x\r\n' % len(packet) + packet + b'\r\n')
+        except OSError:
+            pass
+        finally:
+            audio.remove_viewer(viewer)
+        self.close_connection = True
+
     def do_POST(self):
-        if self.path not in ('/input', '/settings', '/keyframe', '/stats') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
+        if self.path not in ('/input', '/settings', '/keyframe', '/stats', '/mute') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
             self.close_connection = True
             return self.reply(403, {'error': 'Unauthorized'})
         if self.headers.get('Origin') not in (None, f'{SCHEME}://127.0.0.1:{PORT}', f'{SCHEME}://{LAN_IP}:{PORT}'):
@@ -747,6 +1043,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(count))
             if self.path == '/settings':
                 return self.reply(200, {'settings': apply_settings(req)})
+            if self.path == '/mute':   # {"on": true|false}: mute the Mac's output (a 15 s lease: send again to keep it)
+                if not isinstance(req, dict) or type(req.get('on')) is not bool:
+                    raise ValueError('Invalid mute request')
+                return self.reply(200, {'ok': True, 'muted': set_mac_mute(req['on'])})
             if self.path == '/stats':
                 ident, stats = validate_client_stats(req)
                 with client_stats_lock:
@@ -903,6 +1203,8 @@ def main():
         except OSError:
             pass
         stop_display()
+        set_mac_mute(False)
+        audio.stop_process()
         server.server_close()
         for process in children:
             process.terminate()

@@ -51,6 +51,18 @@ final class PlaySession {
     var viewMetrics: () -> (view: CGSize, scale: CGFloat, content: CGRect) = { (.zero, 1, .zero) }   // 由畫面層提供（點）
     private let debugID = "ios-" + String(UUID().uuidString.prefix(6)).lowercased()
 
+    // 遊戲聲音（Mac -> iPhone，不經過遊戲）與「Mac 靜音」
+    let audioPlayer = AudioPlayer()
+    private(set) var hostHasAudio = false               // /settings 的 audio：host 有聲音輔助程式
+    private(set) var audioError = ""                    // 最近一次聲音串流失敗的原因（連上就清掉）
+    var onAudioState: (() -> Void)?
+    private(set) var audioWanted = true                 // UI 的「聲音」開關
+    private(set) var muteWanted = false                 // UI 的「Mac 靜音」開關
+    private var audioTask: Task<Void, Never>?
+    private var muteTask: Task<Void, Never>?
+    var audioKbps: Int { audioPlayer.kbps() }
+    var audioBufferMs: Int { Int(audioPlayer.bufferMs.rounded()) }
+
     // 手把（iPhone 接的控制器 -> 遊戲）與震動（遊戲 -> iPhone）
     private(set) var padName: String?                   // iPhone 上的手把名稱；nil = 沒有
     private(set) var hostPads = 0                       // 遊戲端目前的虛擬手把數
@@ -90,6 +102,8 @@ final class PlaySession {
     func pause() async {
         tasks.forEach { $0.cancel() }
         tasks = []
+        stopAudio()
+        await stopMute()
         viewportTask?.cancel()
         viewportSent = nil   // 重新連線後再送一次
         debug.reset()
@@ -124,6 +138,7 @@ final class PlaySession {
             do {
                 let r = try await api.settings()
                 mode = r.inject == "full" ? .full : .minimal
+                hostHasAudio = r.audio == true
                 settings = r.settings
                 targetFPS = r.settings.fps
                 streamWidth = r.settings.width
@@ -151,6 +166,7 @@ final class PlaySession {
         tasks.append(Task { [weak self] in await self?.pollLoop() })
         tasks.append(Task { [weak self] in await self?.statsLoop() })
         tasks.append(Task { [weak self] in await self?.debugLoop() })
+        applyAudioState()
         switch mode {
         case .full: tasks.append(Task { [weak self] in await self?.streamLoop() })
         case .minimal: tasks.append(Task { [weak self] in await self?.frameLoop() })
@@ -201,12 +217,14 @@ final class PlaySession {
         var tick = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard debugLevel > 0, connected else { continue }
+            guard connected, debugLevel > 0 || (audioWanted && hostHasAudio) else { continue }
             tick += 1
+            if debugLevel == 0, tick % 4 != 1 { continue }   // 只有聲音需要時鐘對齊：每 2 秒一次就夠
             let t0 = nowMicros()
             if let r = try? await api.ping() {
                 debug.addPing(ClockSample(t0: t0, t1: nowMicros(), server: r.nowUs), ptsBaseUs: r.ptsBaseUs ?? 0)
             }
+            guard debugLevel > 0 else { continue }
             if debugLevel >= 2, mode == .full, tick % 2 == 0 { macStats = try? await api.macStats() }
             if tick % 4 == 0 { await api.postStats(id: debugID, debugSnapshot()) }
         }
@@ -313,6 +331,74 @@ final class PlaySession {
     /// 還有文字操作在路上（這時候不要用 host 回報的文字覆蓋本地文字）
     var hasPendingText: Bool { textSending || !textQueue.isEmpty }
 
+
+    // MARK: 遊戲聲音（GET /audio）與 Mac 靜音（POST /mute 的租約）
+    func setAudio(_ on: Bool) { audioWanted = on; applyAudioState() }
+    func setMuteMac(_ on: Bool) { muteWanted = on; applyAudioState() }
+
+    /// 依兩個開關（和連線狀態）啟停聲音串流與靜音租約；pause() 會全部停掉，重新連線後 run() 再叫一次。
+    func applyAudioState() {
+        guard !tasks.isEmpty else { return }
+        if audioWanted, hostHasAudio {
+            if audioTask == nil { startAudio() }
+        } else { stopAudio() }
+        if muteWanted { if muteTask == nil { startMute() } } else if muteTask != nil { Task { await stopMute() } }
+        onAudioState?()
+    }
+
+    private func startAudio() {
+        let api = self.api, pins = self.pins, player = audioPlayer
+        player.desiredDelayMs = { [debug] pts in debug.audioDelayMs(audioPtsUs: pts) }
+        audioTask = Task { [weak self] in
+            #if os(iOS)
+            await MainActor.run { AudioSessionConfig.apply(microphone: false) }
+            #endif
+            var failures = 0
+            while !Task.isCancelled {
+                let receiver = StreamReceiver(api: api, pins: pins, path: "/audio")
+                player.reset()
+                receiver.onPacket = { player.handle($0) }
+                do {
+                    try await receiver.run()
+                } catch is CancellationError {
+                    break
+                } catch {
+                    if Task.isCancelled { break }
+                    failures += 1
+                    await MainActor.run { self?.audioError = error.localizedDescription; self?.onAudioState?() }
+                    if let e = error as? APIError, e.isFatal { break }
+                    if case StreamError.http(404) = error { break }   // 這個 host 沒有聲音
+                }
+                try? await Task.sleep(nanoseconds: UInt64(min(5, 1 + failures)) * 500_000_000)
+            }
+            player.reset()
+        }
+    }
+
+    private func stopAudio() {
+        audioTask?.cancel()
+        audioTask = nil
+        audioPlayer.reset()
+    }
+
+    private func startMute() {
+        let api = self.api
+        muteTask = Task {
+            while !Task.isCancelled {
+                await api.mute(true)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+
+    /// 租約不再續了；也直接告訴 host 還原（host 自己 15 秒後也會還原）
+    private func stopMute() async {
+        guard muteTask != nil else { return }
+        muteTask?.cancel()
+        muteTask = nil
+        await api.mute(false)
+    }
+
     // MARK: 手把與震動
     /// 是否播放遊戲的震動（UI 層的「震動」開關）。關掉時請求不帶 hap，Mac 端不會為這支手機掛 hook 或排隊。
     var hapticsEnabled: Bool {
@@ -360,6 +446,13 @@ final class PlaySession {
             }
             self.padSending = false
         }
+    }
+
+    /// 除錯浮層的聲音那一行（沒開聲音就沒有）：位元率 + 緩衝；失敗時顯示原因
+    func audioSummary() -> String {
+        guard audioWanted, hostHasAudio else { return "" }
+        if !audioError.isEmpty, audioKbps == 0 { return "\n" + String(format: NSLocalizedString("Audio: %@", comment: ""), audioError) }
+        return "\n" + String(format: NSLocalizedString("Audio: %d kbps · buffer %d ms", comment: ""), audioKbps, audioBufferMs)
     }
 
     /// 除錯浮層 / 面板用的一行：手把名稱 + 連線狀態 + 震動計數

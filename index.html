@@ -19,7 +19,7 @@ dialog{width:min(430px,92vw);max-height:calc(100dvh - 24px);overflow:auto;backgr
 <div id="kbWrap"><div id="kbBar" hidden role="group" aria-label="輸入文字"><button id="kbOpen" type="button">輸入文字</button><input id="kbInput" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="輸入文字"><button id="kbSend" type="button" aria-label="送出">↵</button><button id="kbClose" type="button" aria-label="關閉文字列">×</button><span id="kbError" role="status"></span></div></div>
 <div id="toolbar" data-direction="vertical" data-auto-fade="true" aria-label="HSR Touch controls">
 <div id="toolbar-head"><button id="grab" aria-label="Drag the toolbar; arrow keys move it" title="Drag the toolbar">⠿</button><button id="directionButton" aria-label="Arrange horizontally" title="Arrange horizontally">↔</button></div>
-<button id="full" title="Fullscreen">Fullscreen</button><button id="reset" title="Release all touches">Release touches</button><button id="dbgBtn" title="Debug info: latency, bitrate, protocol">Debug: off</button><button id="settingsButton">Stream</button><span id="state" role="status">Connecting…</span></div>
+<button id="full" title="Fullscreen">Fullscreen</button><button id="reset" title="Release all touches">Release touches</button><button id="dbgBtn" title="Debug info: latency, bitrate, protocol">Debug: off</button><button id="audioBtn" title="Game sound from the Mac (needs a browser that can decode AAC-ELD)" hidden>Sound: on</button><button id="muteBtn" title="Mute the Mac while you play here" hidden>Mac mute: off</button><button id="settingsButton">Stream</button><span id="state" role="status">Connecting…</span></div>
 <div id="hint">Rotate your phone to landscape. Touch the game image directly.</div>
 <dialog id="settingsDialog" aria-labelledby="settingsTitle">
 <h1 id="settingsTitle">Stream settings</h1>
@@ -125,7 +125,7 @@ const z=s.sizes,v=m&&m.video,enc=v&&v.encoder,cs=z.decodedColour;
 if(m&&m.window)lines.push('Window     Mac window '+sz(m.window)+' pt = '+sz(m.windowPx)+' px (x'+m.backingScale+')  drawable '+sz(m.drawable)+'  encoded '+sz(m.encoded));
 lines.push('Client     view '+z.view.w+'×'+z.view.h+' x'+z.scale+' = '+sz(z.viewPx)+' px · decoded '+sz(z.decoded)+' · touch rect '+z.contentRect.w+'×'+z.contentRect.h+' @'+z.contentRect.x+','+z.contentRect.y+' · letterbox '+z.barsPx.x+'/'+z.barsPx.y+' px (x/y per side)');
 if(v)lines.push('Colour     game '+fmt(v.srcFormat)+' '+fmt(v.srcBitsPerChannel)+'-bit'+(v.hdr?' HDR/10-bit':' SDR')+(v.clampedToSDR?' (clamped to SDR)':'')+' · layer '+fmt(v.layerColorSpace)+(enc?' · encoder '+enc.codec.toUpperCase()+' '+fmt(enc.profile)+' L'+fmt(enc.level)+' '+fmt(enc.chroma)+' '+fmt(enc.bitDepth)+'-bit '+enc.range+' · tags '+enc.primaries+'/'+enc.transfer+'/'+enc.matrix:'')+(cs?' · decoded '+cs.primaries+'/'+cs.transfer+'/'+cs.matrix+' '+(cs.fullRange?'full':'limited'):''));
-return lines.join('\n')}
+{const al=audioLine();if(al)lines.push(al)}return lines.join('\n')}
 function dbgApply(){dbgEl.hidden=dbgMode===0;dbgBtn.textContent='Debug: '+['off','line','full'][dbgMode];try{localStorage.setItem('playtouch-debug',String(dbgMode))}catch(e){}if(dbgMode)dbgRender()}
 function dbgRender(){dbgEl.textContent=dbgText()}
 dbgBtn.onclick=()=>{dbgMode=(dbgMode+1)%3;dbgApply()};
@@ -211,9 +211,41 @@ for(;;){if(have<4)break;const dv=new DataView(buf.buffer),len=dv.getUint32(0);if
 cfgKey='';await sleep(600)}}
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&streamAbort)streamAbort.abort()});   // lets the Mac stop encoding while the page is in the background
 function notice(text){const n=document.querySelector('#notice');n.textContent=text;n.hidden=false;n.onclick=()=>n.hidden=true}
-async function start(){let mode='minimal';for(;;){try{const r=await fetch('/settings',{headers});if(r.ok){const d=await r.json();mode=d.inject||'minimal';targetFPS=d.settings.fps;streamWidth=d.settings.width;break}}catch(e){}await sleep(500)}
+// ---- game audio (Mac -> browser, outside the game): GET /audio = the same packets as /stream; type 0 config (JSON), type 1 = [u8 n]{[u16 size][AAC-ELD frame]}, pts = Mac CLOCK_UPTIME_RAW us.
+// Optional: needs AudioDecoder with AAC-ELD (mp4a.40.39) or AAC-LC; otherwise the button stays hidden and nothing is played. Autoplay rules: the context starts on the first tap.
+const audioBtn=document.querySelector('#audioBtn'),muteBtn=document.querySelector('#muteBtn');
+const aud={want:localStorage.getItem('playtouch-audio')!=='0',ctx:null,dec:null,next:0,kb:[],lead:0,err:'',supported:false,mute:localStorage.getItem('playtouch-mute')==='1',abort:null};
+function audioKbps(){const t=performance.now();aud.kb=aud.kb.filter(x=>t-x[0]<2000);return Math.round(aud.kb.reduce((a,x)=>a+x[1],0)*8/1000/2)}
+function audioLine(){return aud.supported&&aud.want?'Audio      '+(aud.err||audioKbps()+' kbps · buffer '+Math.max(0,Math.round(aud.lead))+' ms'):''}
+function audioUI(){audioBtn.textContent='Sound: '+(aud.want?'on':'off');muteBtn.textContent='Mac mute: '+(aud.mute?'on':'off');try{localStorage.setItem('playtouch-audio',aud.want?'1':'0');localStorage.setItem('playtouch-mute',aud.mute?'1':'0')}catch(e){}}
+function audioPlay(data){if(!aud.ctx||aud.ctx.state!=='running'){data.close();return}const ctx=aud.ctx,n=data.numberOfFrames,buf=ctx.createBuffer(2,n,48000);
+for(let c=0;c<2;c++){const tmp=new Float32Array(n);data.copyTo(tmp,{planeIndex:Math.min(c,data.numberOfChannels-1),format:'f32-planar'});buf.copyToChannel(tmp,c)}data.close();
+const now=ctx.currentTime;if(aud.next<now+0.005)aud.next=now+0.04;aud.lead=(aud.next-now)*1000;if(aud.lead>200)return;   // underrun: restart with a 40 ms buffer; far ahead: drop
+const src=ctx.createBufferSource();src.buffer=buf;src.connect(ctx.destination);src.start(aud.next);aud.next+=n/48000}
+async function audioStart(cfg){const asc=Uint8Array.from(atob(cfg.asc),c=>c.charCodeAt(0));
+const conf={codec:cfg.codec==='aace'?'mp4a.40.39':'mp4a.40.2',sampleRate:48000,numberOfChannels:2,description:asc};
+let ok=false;try{ok=(await AudioDecoder.isConfigSupported(conf)).supported}catch(e){}
+if(!ok){aud.supported=false;audioBtn.hidden=true;aud.err='this browser cannot decode '+conf.codec;return false}
+if(aud.dec&&aud.dec.state!=='closed')aud.dec.close();aud.dec=new AudioDecoder({output:audioPlay,error:e=>{aud.err=e.message}});aud.dec.configure(conf);return true}
+function audioHandle(type,pts,payload){if(type===0){try{audioStart(JSON.parse(new TextDecoder().decode(payload)))}catch(e){aud.err='bad audio config'}return}
+if(type!==1||!aud.dec||aud.dec.state!=='configured'||!aud.want)return;aud.kb.push([performance.now(),payload.length+13]);
+const n=payload[0];let o=1,t=pts;for(let i=0;i<n&&o+2<=payload.length;i++){const size=(payload[o]<<8)|payload[o+1];o+=2;if(o+size>payload.length)break;
+if(aud.dec.decodeQueueSize<20)aud.dec.decode(new EncodedAudioChunk({type:'key',timestamp:t,data:payload.subarray(o,o+size)}));o+=size;t+=10667}}
+async function audioLoop(){while(true){if(document.hidden||!aud.want){await sleep(500);continue}let buf=new Uint8Array(1<<16),have=0;aud.abort=new AbortController();
+try{const resp=await fetch('/audio',{headers,cache:'no-store',signal:aud.abort.signal});if(!resp.ok)throw Error('no audio ('+resp.status+')');aud.err='';const reader=resp.body.getReader();
+for(;;){const{done,value}=await reader.read();if(done)break;if(have+value.length>buf.length){const bigger=new Uint8Array(Math.max(buf.length*2,have+value.length));bigger.set(buf.subarray(0,have));buf=bigger}buf.set(value,have);have+=value.length;
+for(;;){if(have<4)break;const dv=new DataView(buf.buffer),len=dv.getUint32(0);if(len<9||len>100000)throw Error('Bad audio packet');if(have<4+len)break;audioHandle(buf[4],Number(dv.getBigUint64(5)),buf.slice(13,4+len));buf.copyWithin(0,4+len,have);have-=4+len}}}
+catch(e){if(e.name!=='AbortError')aud.err=e.message}await sleep(1000)}}
+function audioResume(){if(aud.supported&&aud.want){if(!aud.ctx)aud.ctx=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive',sampleRate:48000});if(aud.ctx.state!=='running')aud.ctx.resume().catch(()=>{})}}
+audioBtn.onclick=()=>{aud.want=!aud.want;if(aud.want)audioResume();else if(aud.abort)aud.abort.abort();audioUI()};
+async function muteTick(){if(!aud.mute)return;try{await fetch('/mute',{method:'POST',headers,body:JSON.stringify({on:true})})}catch(e){}}
+muteBtn.onclick=async()=>{aud.mute=!aud.mute;audioUI();if(aud.mute)muteTick();else try{await fetch('/mute',{method:'POST',headers,body:JSON.stringify({on:false})})}catch(e){}};
+setInterval(muteTick,5000);addEventListener('pagehide',()=>{fetch('/mute',{method:'POST',headers,body:JSON.stringify({on:false}),keepalive:true}).catch(()=>{})});
+document.addEventListener('pointerdown',audioResume,{passive:true});
+async function audioInit(hostAudio){if(!hostAudio||!window.AudioDecoder||!(window.AudioContext||window.webkitAudioContext))return;aud.supported=true;audioBtn.hidden=false;muteBtn.hidden=false;audioUI();audioLoop()}
+async function start(){let mode='minimal',hostAudio=false;for(;;){try{const r=await fetch('/settings',{headers});if(r.ok){const d=await r.json();mode=d.inject||'minimal';targetFPS=d.settings.fps;streamWidth=d.settings.width;hostAudio=!!d.audio;break}}catch(e){}await sleep(500)}
 if(mode==='full'){let ok=false;try{ok=!!window.VideoDecoder&&(await VideoDecoder.isConfigSupported({codec:'avc1.64002a'})).supported}catch(e){}
-if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('label[for=quality]').hidden=true;document.querySelector('#quality').hidden=true;document.querySelector('#bitrateLabel').hidden=false;for(const[id,v,t]of [['fps',120,'120'],['width',1920,'1920 px'],['width',2560,'2560 px'],['width',0,'Native (screen width)']])document.getElementById(id).add(new Option(t,v));document.querySelector('#codecLabel').hidden=false;document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();return}
+if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('label[for=quality]').hidden=true;document.querySelector('#quality').hidden=true;document.querySelector('#bitrateLabel').hidden=false;for(const[id,v,t]of [['fps',120,'120'],['width',1920,'1920 px'],['width',2560,'2560 px'],['width',0,'Native (screen width)']])document.getElementById(id).add(new Option(t,v));document.querySelector('#codecLabel').hidden=false;document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();audioInit(hostAudio);return}
 notice('WebCodecs is unavailable here (it needs HTTPS and iOS 16.4 or newer), so the picture falls back to JPEG screen capture. The Mac needs Screen Recording permission for that. Tap to dismiss.')}
 getSettings().catch(()=>{});drawFrames()}
 // ---- remote keyboard: the game focused a text field (status.keyboard.active). iOS Safari opens its keyboard only from a tap, so the bar shows a button. ----

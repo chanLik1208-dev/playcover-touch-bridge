@@ -607,7 +607,7 @@ func daemonTests() {
     // StartOptions + per-game memory
     let o = StartOptions(inject: "full", headless: false, codec: "hevc")
     let json = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(o)) as! [String: Any]
-    check(Set(json.keys) == ["inject", "headless", "codec"] && json["inject"] as? String == "full" && json["headless"] as? Bool == false, "StartOptions JSON keys match daemon.py's /start")
+    check(Set(json.keys) == ["inject", "headless", "codec", "fps"] && json["inject"] as? String == "full" && json["headless"] as? Bool == false, "StartOptions JSON keys match daemon.py's /start")
     check(StartOptions(inject: "weird", headless: true, codec: "av1").normalized() == .standard, "unknown inject / codec fall back to the defaults")
     let suite = "playtouch.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
@@ -684,6 +684,39 @@ func padTests() {
     check(status?.haptics == [HapticEvent(kind: "impact", intensity: 0.6, durationMs: 30)] && status?.pads == 1, "HostStatus decodes haptics and pads")
 }
 
+// MARK: - 遊戲聲音：封包 -> AudioConfig / 幀 -> AAC-ELD 解碼（真的 Core Audio）
+
+/// build/audio selftest 的輸出（config + 1 秒 440 Hz 正弦的 AAC-ELD 封包）-> PacketParser -> AACDecoder，檢查頻率和音量。
+func audioDecodeTests(_ path: String) {
+    print("== audio decode: \(path) ==")
+    guard let data = FileManager.default.contents(atPath: path) else { check(false, "audio selftest file readable"); return }
+    var parser = PacketParser()
+    guard let packets = try? parser.feed(data) else { check(false, "audio packets parse"); return }
+    guard let first = packets.first, first.type == 0, let config = AudioConfig.parse(first.payload) else { check(false, "first packet is a valid audio config"); return }
+    check(config.sampleRate == 48000 && config.channels == 2 && config.frameSamples >= 256, "config: 48 kHz stereo, \(config.codec) \(config.frameSamples) samples/frame")
+    guard let decoder = AACDecoder(config) else { check(false, "decoder created for \(config.codec)"); return }
+    var pcm: [Float] = []
+    var ptsOK = true, last: UInt64 = 0
+    for packet in packets.dropFirst() where packet.type == 1 {
+        if last != 0 && packet.pts <= last { ptsOK = false }
+        last = packet.pts
+        for frame in AudioConfig.frames(in: packet.payload) { if let out = decoder.decode(frame) { pcm += out } }
+    }
+    check(ptsOK, "audio packet pts strictly increase")
+    check(pcm.count >= 2 * 40_000, "decoded about a second of audio (\(pcm.count / 2) frames)")
+    // 跳過編碼器的啟動延遲，量中間 0.5 秒：RMS 約 0.5/sqrt(2) = 0.35，過零率約 440 Hz
+    let body = Array(pcm[(2 * 12_000)..<min(pcm.count, 2 * 36_000)])
+    let left = stride(from: 0, to: body.count, by: 2).map { body[$0] }
+    let rms = (left.reduce(0) { $0 + Double($1 * $1) } / Double(left.count)).squareRoot()
+    var crossings = 0
+    for i in 1..<left.count where left[i - 1] < 0 && left[i] >= 0 { crossings += 1 }
+    let hz = Double(crossings) / (Double(left.count) / 48000)
+    check(abs(rms - 0.3536) < 0.04, "decoded level matches the sine (rms \(String(format: "%.3f", rms)))")
+    check(abs(hz - 440) < 12, "decoded frequency is 440 Hz (\(Int(hz)) Hz)")
+    check(AudioConfig.frames(in: Data([2, 0, 3, 1, 2, 3, 0, 5, 9])).count == 1, "frames(in:) stops at a truncated frame")
+    check(AudioConfig.parse(Data("{}".utf8)) == nil, "bad config rejected")
+}
+
 // MARK: - main
 
 @main
@@ -696,6 +729,8 @@ struct Main {
             await liveDaemon(args[2])
         } else if args.count >= 3 && args[1] == "live-minimal" {
             await liveMinimal(args[2])
+        } else if args.count >= 3 && args[1] == "audio-decode" {
+            audioDecodeTests(args[2])
         } else if args.count >= 3 && args[1] == "dump-configs" {
             // 把真實的 VideoToolbox config 封包寫成 JSON，給 node 驗證 index.html 的 hvcC 建構
             unitTests()

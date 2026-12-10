@@ -29,6 +29,8 @@ final class PlayViewController: UIViewController {
     private let hapticsButton = UIButton(type: .system)
     private let padLabel = UILabel()
     private static let hapticsKey = "playtouch.haptics"   // 預設開
+    private let audioButton = UIButton(type: .system), muteButton = UIButton(type: .system)   // 聲音（預設開）/ Mac 靜音（預設關）
+    private static let audioKey = "playtouch.audio", muteKey = "playtouch.muteMac"
     private static let debugKey = "playtouch.debug"
     // 串流畫質：fps / 寬度 / 位元率三個選單（full 模式）
     private let fpsButton = UIButton(type: .system), widthButton = UIButton(type: .system), bitrateButton = UIButton(type: .system)
@@ -223,6 +225,17 @@ final class PlayViewController: UIViewController {
             self.setHaptics(!self.hapticsOn)
         }, for: .touchUpInside)
         setHaptics(hapticsOn)
+        for b in [audioButton, muteButton] {
+            var c = UIButton.Configuration.tinted()
+            c.buttonSize = .small
+            c.baseForegroundColor = .white
+            c.baseBackgroundColor = .white
+            b.configuration = c
+        }
+        audioButton.addAction(UIAction { [weak self] _ in self.map { $0.setAudio(!$0.audioOn) } }, for: .touchUpInside)
+        muteButton.addAction(UIAction { [weak self] _ in self.map { $0.setMuteMac(!$0.muteOn) } }, for: .touchUpInside)
+        setAudio(audioOn)
+        setMuteMac(muteOn)
 
         let streamCaption = UILabel()
         streamCaption.text = NSLocalizedString("Stream quality", comment: "")
@@ -260,6 +273,7 @@ final class PlayViewController: UIViewController {
             button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
             debugButton,
             hapticsButton, padLabel,
+            audioButton, muteButton,
             codecCaption, codecControl,
             streamCaption, streamRow,
         ]
@@ -333,7 +347,7 @@ final class PlayViewController: UIViewController {
     private func refreshDebug() {
         let level = session.debugLevel
         guard level > 0 else { return }
-        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level) + "\n" + session.padSummary()
+        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level) + "\n" + session.padSummary() + session.audioSummary()
     }
 
     // MARK: 震動（遊戲 -> 手機 / 手把）：預設開，記在 UserDefaults
@@ -343,6 +357,22 @@ final class PlayViewController: UIViewController {
         UserDefaults.standard.set(on, forKey: Self.hapticsKey)
         session.hapticsEnabled = on
         hapticsButton.configuration?.title = NSLocalizedString(on ? "Vibration: on" : "Vibration: off", comment: "")
+    }
+
+    // MARK: 遊戲聲音（Mac -> 手機，預設開）與 Mac 靜音（預設關）：記在 UserDefaults
+    private var audioOn: Bool { UserDefaults.standard.object(forKey: Self.audioKey) as? Bool ?? true }
+    private var muteOn: Bool { UserDefaults.standard.object(forKey: Self.muteKey) as? Bool ?? false }
+
+    private func setAudio(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.audioKey)
+        session.setAudio(on)
+        audioButton.configuration?.title = NSLocalizedString(on ? "Sound: on" : "Sound: off", comment: "")
+    }
+
+    private func setMuteMac(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.muteKey)
+        session.setMuteMac(on)
+        muteButton.configuration?.title = NSLocalizedString(on ? "Mute Mac: on" : "Mute Mac: off", comment: "")
     }
 
     private func togglePanel() {

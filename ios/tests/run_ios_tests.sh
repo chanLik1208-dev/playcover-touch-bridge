@@ -26,6 +26,9 @@ if command -v node >/dev/null; then node ios/tests/viewport_check.mjs || status=
 if command -v node >/dev/null; then node ios/tests/stats_check.mjs || status=1; fi   # index.html rolling stats / clock sync / latency (same vectors as StatMath, ClockSync)
 if command -v node >/dev/null; then node ios/tests/textdiff_check.mjs || status=1; fi   # index.html remote-keyboard diff (same vectors as TextDiff)
 
+# game audio: Audio.swift's encoder (selftest = a sine through the same AAC-ELD path as the live capture) -> the app's PacketParser + AACDecoder
+xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 Audio.swift -o build/audio 2>/dev/null && ./build/audio selftest 1 > build/audio_selftest.bin && ./build/ios_tests audio-decode build/audio_selftest.bin || status=1
+
 ./build/frametap_server $TOKEN 40 build/frametap_stats.json 2>build/frametap_server.log &
 FT=$!
 FT_STATS_FILE=build/frametap_stats.json python3 ios/tests/live_host.py full 19483 19482 $TOKEN build/ios_record_full.json >build/ios_host_full.log 2>&1 &

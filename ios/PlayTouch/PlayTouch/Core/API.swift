@@ -26,6 +26,7 @@ struct StreamSettings: Codable, Equatable {
 struct SettingsResponse: Decodable {
     var settings: StreamSettings
     var inject: String?
+    var audio: Bool?     // host 有遊戲聲音輔助程式（舊 host 沒有這個欄位）
 }
 
 /// POST /input 的回覆（op = status / keepalive / touch / reset）
@@ -165,8 +166,13 @@ final class PlayTouchAPI {
     }
 
     @discardableResult
-    func postSettings(_ s: StreamSettings) async throws -> StreamSettings {
-        let (data, http) = try await perform(request("/settings", method: "POST", body: try JSONEncoder().encode(s)))
+    func postSettings(_ s: StreamSettings, auto: Bool = false) async throws -> StreamSettings {
+        var body = try JSONEncoder().encode(s)
+        if auto, var json = try JSONSerialization.jsonObject(with: body) as? [String: Any] {   // 自動調整的暫時值：host 套用但不存檔
+            json["auto"] = true
+            body = try JSONSerialization.data(withJSONObject: json)
+        }
+        let (data, http) = try await perform(request("/settings", method: "POST", body: body))
         try check(data, http)
         struct Reply: Decodable { var settings: StreamSettings }
         guard let r = try? JSONDecoder().decode(Reply.self, from: data) else { throw APIError.badResponse }
@@ -246,5 +252,14 @@ final class PlayTouchAPI {
         return (data, n)
     }
 
-    func streamRequest() -> URLRequest { request("/stream", timeout: 15) }
+    func streamRequest(path: String = "/stream") -> URLRequest { request(path, timeout: 15) }
+
+    /// POST /mute：把 Mac 的輸出靜音（租約 15 秒，要定期再送；host 在租約過期、收到 off 或結束時還原）。
+    @discardableResult
+    func mute(_ on: Bool) async -> Bool {
+        struct Body: Encodable { var on: Bool }
+        guard let body = try? JSONEncoder().encode(Body(on: on)), let (data, http) = try? await perform(request("/mute", method: "POST", body: body, timeout: 4)) else { return false }
+        _ = data
+        return (200..<300).contains(http.statusCode)
+    }
 }

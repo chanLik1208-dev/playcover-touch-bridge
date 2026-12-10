@@ -17,6 +17,7 @@ final class StreamReceiver: DataSink, @unchecked Sendable {
     private let link: Link
     private let api: PlayTouchAPI
     private let pins: PinStore
+    private let path: String
     private let queue = DispatchQueue(label: "playtouch.stream")
     var onPacket: ((Packet) -> Void)?   // 在 queue 上呼叫
     var onBytes: ((Int) -> Void)?
@@ -29,8 +30,9 @@ final class StreamReceiver: DataSink, @unchecked Sendable {
     private var cancelled = false
     private var failure: Error?
 
-    init(api: PlayTouchAPI, pins: PinStore) {
+    init(api: PlayTouchAPI, pins: PinStore, path: String = "/stream") {
         self.api = api
+        self.path = path
         link = api.link
         self.pins = pins
     }
@@ -64,7 +66,7 @@ final class StreamReceiver: DataSink, @unchecked Sendable {
         ops.maxConcurrentOperationCount = 1
         let s = URLSession(configuration: config, delegate: d, delegateQueue: ops)
         session = s
-        let t = s.dataTask(with: api.streamRequest())
+        let t = s.dataTask(with: api.streamRequest(path: path))
         task = t
         t.resume()
     }

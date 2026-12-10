@@ -97,3 +97,9 @@
 "connected" = "已連接手機";
 "connected to game" = "已連到遊戲";
 "Haptics: %d" = "震動事件：%d";
+"Sound: on" = "聲音：開";
+"Sound: off" = "聲音：關";
+"Mute Mac: on" = "Mac 靜音：開";
+"Mute Mac: off" = "Mac 靜音：關";
+"Audio: %d kbps · buffer %d ms" = "聲音：%d kbps · 緩衝 %d ms";
+"Audio: %@" = "聲音：%@";

@@ -191,6 +191,16 @@ final class DebugCounters: @unchecked Sendable {
         if ms >= 0 && ms < 10_000 { latency.add(ms) }   // 負數或 10 秒以上 = 時鐘還沒對準 / 串流剛重啟，不採用
     }
 
+    /// 聲音要在抵達後多久播，才會和影像一起（毫秒）：影像從擷取到顯示的延遲（中位數）減掉這批聲音已經在路上花的時間。
+    /// 時鐘還沒對準或還沒有影像延遲樣本就回 nil（呼叫端用最小緩衝）。音訊 pts 在 Mac 的 CLOCK_UPTIME_RAW 上（微秒）。
+    func audioDelayMs(audioPtsUs: Double, at now: Double = nowMicros()) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard let offset = clock.offset, latency.count >= 5, let video = latency.median else { return nil }
+        let transitMs = (now + offset - audioPtsUs) / 1000
+        guard transitMs > -50, transitMs < 2000 else { return nil }
+        return video - transitMs
+    }
+
     /// 傳輸 / 編碼等「不是計數器」的欄位由呼叫端填好 base，這裡補上計數器與統計。
     func fill(_ base: DebugSnapshot, drawFps: Int, at t: Double = nowMicros()) -> DebugSnapshot {
         lock.lock(); defer { lock.unlock() }
