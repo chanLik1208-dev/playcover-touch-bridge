@@ -233,6 +233,12 @@ private struct OptionsSheet: View {
                         Text("HEVC").tag("hevc")
                     }
                     .pickerStyle(.segmented).disabled(!full)
+                    Picker("Frame rate", selection: $options.fps) {
+                        Text("Saved").tag(0)
+                        Text("60 fps").tag(60)
+                        Text("120 fps").tag(120)
+                    }
+                    .pickerStyle(.segmented).disabled(!full)
                 } footer: {
                     Text(LocalizedStringKey(full ? "Full mode needs no Screen Recording permission. Your choices are remembered for this game."
                                                  : "Simple mode needs the Screen Recording permission on the Mac. Your choices are remembered for this game."))
@@ -250,7 +256,8 @@ private struct OptionsSheet: View {
                         }
                     }
                 } footer: {
-                    if running { Text("Changing the video mode or window setting restarts the game.") }
+                    if running { Text("Changing the video mode or window setting restarts the game. To play at 120 fps, choose 120 fps and tap Restart game: the game reads the screen rate only when it launches.") }
+                    else if full { Text("120 fps on a 60 Hz Mac is set up before the game launches. Choosing 120 fps later, while the game runs, needs a restart from here.") }
                 }
             }
             .navigationTitle(game.name)

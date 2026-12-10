@@ -8,7 +8,7 @@ Authenticated endpoints (header X-PlayTouch-Pair: <pairing secret>, build/daemon
   GET  /games         [{bundleId, name, version, iconURL}] for every *.app in PlayCover's Applications folder
   GET  /icon/<id>     PNG icon of that app (CgBI-crushed iOS PNGs are converted with sips)
   GET  /session       {running, bundleId, url, token, inject, headless, codec} or {running: false}
-  POST /start         {bundleId, inject, headless, codec[, restart]} -> starts host.py (one game at a time), returns the session
+  POST /start         {bundleId, inject, headless, codec[, fps][, restart]} -> starts host.py (one game at a time), returns the session
   POST /stop          stops host.py (SIGTERM, SIGKILL after 5 s) and quits the game it launched (SIGTERM)
 
 A host.py that is already running (build/session.json + its port answers) is adopted, so a session started by hand or
@@ -453,7 +453,7 @@ class Sessions:
         return result
 
     # -- starting
-    def start(self, game, inject, headless, codec, restart):
+    def start(self, game, inject, headless, codec, restart, fps=0):
         if not self.op.acquire(blocking=False):
             raise Busy('Another start or stop is in progress')
         try:
@@ -467,7 +467,7 @@ class Sessions:
             with self.state:
                 self.starting = True
             try:
-                managed = self.spawn(game, inject, headless, codec)
+                managed = self.spawn(game, inject, headless, codec, fps)
             finally:
                 with self.state:
                     self.starting = False
@@ -478,12 +478,14 @@ class Sessions:
         finally:
             self.op.release()
 
-    def spawn(self, game, inject, headless, codec):
-        env = {key: value for key, value in os.environ.items() if key not in ('PLAYTOUCH_HEADLESS', 'PLAYTOUCH_CODEC', 'PLAYTOUCH_TOKEN')}
+    def spawn(self, game, inject, headless, codec, fps=0):
+        env = {key: value for key, value in os.environ.items() if key not in ('PLAYTOUCH_HEADLESS', 'PLAYTOUCH_CODEC', 'PLAYTOUCH_FPS', 'PLAYTOUCH_TOKEN')}
         env.update({'PLAYTOUCH_APP': game.id, 'PLAYTOUCH_INJECT': inject, 'PLAYTOUCH_HOST': LAN_IP, 'PYTHONUNBUFFERED': '1'})
         if inject == 'full':
             env['PLAYTOUCH_HEADLESS'] = '1' if headless else '0'
             env['PLAYTOUCH_CODEC'] = codec
+            if fps:
+                env['PLAYTOUCH_FPS'] = str(fps)   # 120 makes host.py create the virtual display before the game launches
         BUILD.mkdir(parents=True, exist_ok=True)
         log_path = BUILD / 'host-daemon.log'
         # host.py's output has the session URL (token) in it: keep the file private and wipe it once the URL has been read.
@@ -632,9 +634,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def start(self, req):
         bundle = req.get('bundleId')
         inject, headless, codec, restart = req.get('inject', 'minimal'), req.get('headless', True), req.get('codec', 'h264'), req.get('restart', False)
+        fps = req.get('fps', 0)   # 0 = keep the saved stream setting; 60 / 120 = start the game with that fps
         if not isinstance(bundle, str) or not BUNDLE_RE.match(bundle):
             raise ValueError('Invalid bundleId')
-        if inject not in INJECTS or codec not in CODECS or type(headless) is not bool or type(restart) is not bool:
+        if inject not in INJECTS or codec not in CODECS or type(headless) is not bool or type(restart) is not bool \
+                or type(fps) is not int or fps not in (0, 60, 120):
             raise ValueError('Invalid options')
         game = scan_games().get(bundle)
         if game is None:
@@ -642,7 +646,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if inject == 'minimal':
             headless = False   # headless only exists in full mode
         try:
-            return self.reply(200, sessions.start(game, inject, headless, codec, restart))
+            return self.reply(200, sessions.start(game, inject, headless, codec, restart, fps))
         except Busy as error:
             return self.reply(409, {'error': str(error)})
         except StartFailed as error:

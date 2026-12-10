@@ -219,7 +219,17 @@ def stop_display(restore=True):
                 proc.terminate()
 
 
-def start_display(w, h):
+def main_display_hz():
+    """The fastest refresh rate the Mac's main screen offers (0 = unknown); asked before the game exists, so no native bridge to ask."""
+    try:
+        build_virtualdisplay()
+        return int(subprocess.run([str(BUILD / 'virtualdisplay'), '--main-hz'], capture_output=True, text=True, timeout=10).stdout.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def start_display(w, h, launch=False):
+    """launch=True: the game does not exist yet; it is told where the display is (PLAYTOUCH_DISPLAY) and moves its own window onto it."""
     build_virtualdisplay()
     log = open(BUILD / 'virtualdisplay.log', 'ab')
     proc = subprocess.Popen([str(BUILD / 'virtualdisplay'), str(w), str(h), '120'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
@@ -227,9 +237,10 @@ def start_display(w, h):
         if not select.select([proc.stdout], [], [], 8)[0]:
             raise ValueError('virtual display helper timed out')
         info = json.loads(proc.stdout.readline())
-        reply = native({'op': 'display', 'x': info['x'], 'y': info['y'], 'w': info['w'], 'h': info['h']})
-        if 'error' in reply:
-            raise ValueError(reply['error'])
+        if not launch:
+            reply = native({'op': 'display', 'x': info['x'], 'y': info['y'], 'w': info['w'], 'h': info['h']})
+            if 'error' in reply:
+                raise ValueError(reply['error'])
     except (ValueError, OSError, KeyError) as error:
         vd['proc'] = proc
         stop_display(restore=False)
@@ -270,6 +281,14 @@ def ensure_display():
         except (ValueError, OSError) as error:
             set_notice('無法建立 120Hz 虛擬螢幕（' + str(error) + '），遊戲只能維持在 Mac 螢幕的 60fps。',
                        'Could not create the 120 Hz virtual display (' + str(error) + '); the game stays at the Mac display\'s 60 fps.')
+            return
+        try:
+            launched = native({'op': 'status'}).get('launchDisplayHz', 0) >= 120
+        except (OSError, ValueError):
+            launched = False
+        if not launched:   # a Unity game reads the screen rate once at launch: it started on the 60 Hz screen, so it needs a restart
+            set_notice('已建立 120Hz 虛擬螢幕，但這個遊戲是以 60fps 啟動的，遊戲只在啟動時讀取螢幕幀率。請回到遊戲庫，選好 120 fps 再重新啟動遊戲，120 才會生效。',
+                       'A 120 Hz virtual display is up, but this game was launched at 60 fps and reads the screen rate only at launch. Go back to the game library, choose 120 fps and restart the game for 120 to take effect.')
             return
         set_notice('Mac 螢幕只有 60Hz，已改用 120Hz 虛擬螢幕讓遊戲跑 120fps。遊戲內的幀率選項可能也要設成 120；MacBook Air 沒有風扇，長時間可能因過熱而降頻。',
                    'The Mac display is only 60 Hz, so a 120 Hz virtual display is now used to let the game run at 120 fps. The game\'s own FPS option may also need to be set to 120, and a fanless MacBook Air may thermal-throttle after a while.')
@@ -762,6 +781,9 @@ def main():
         stream_settings = DEFAULT_SETTINGS.copy()
     if FULL and os.environ.get('PLAYTOUCH_CODEC') in CODECS:   # set by daemon.py: the codec chosen in the app for this start
         stream_settings = {**stream_settings, 'codec': os.environ['PLAYTOUCH_CODEC']}
+    if FULL and os.environ.get('PLAYTOUCH_FPS', '').isdigit() and int(os.environ['PLAYTOUCH_FPS']) in FPS_CHOICES:   # the fps chosen in the app's start sheet
+        stream_settings = {**stream_settings, 'fps': int(os.environ['PLAYTOUCH_FPS'])}
+        save_settings(stream_settings)
     session = BUILD / 'session.json'
     if session.exists():
         TOKEN = json.loads(session.read_text())['token']
@@ -779,6 +801,14 @@ def main():
         session.write_text(json.dumps({'token': TOKEN}))
         session.chmod(0o600)
         env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN, 'PLAYTOUCH_HEADLESS': '1' if HEADLESS else '0'}
+        if FULL and HEADLESS_ASKED and stream_settings['fps'] >= 120 and 0 < main_display_hz() < 120:
+            # 120 fps wanted on a 60 Hz Mac: the game reads its screen rate at launch, so the virtual display must exist first
+            try:
+                start_display(*VD_DEFAULT_SIZE, launch=True)
+                env['PLAYTOUCH_DISPLAY'] = '%d,%d,%d,%d,%d' % (vd['x'], vd['y'], vd['w'], vd['h'], round(vd['hz']))
+                print('Mac 螢幕只有 60Hz：已先建立 120Hz 虛擬螢幕再啟動遊戲，讓遊戲一開始就以 120Hz 為準。', flush=True)
+            except (ValueError, OSError) as error:
+                print('啟動前無法建立 120Hz 虛擬螢幕（' + str(error) + '），遊戲會照常啟動。', flush=True)
         game_log = open(BUILD / 'game.log', 'ab')
         subprocess.Popen([str(APP)], env=env, stdout=game_log, stderr=game_log, start_new_session=True)
         for _ in range(120):

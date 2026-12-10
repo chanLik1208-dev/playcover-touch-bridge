@@ -76,7 +76,11 @@
 "Continue" = "繼續";
 "Start" = "開始";
 "Restart game" = "重新啟動遊戲";
-"Changing the video mode or window setting restarts the game." = "更改畫面模式或視窗設定會重新啟動遊戲。";
+"Changing the video mode or window setting restarts the game. To play at 120 fps, choose 120 fps and tap Restart game: the game reads the screen rate only when it launches." = "更改畫面模式或視窗設定會重新啟動遊戲。要玩 120 fps，請選 120 fps 再按「重新啟動遊戲」：遊戲只在啟動時讀取螢幕幀率。";
+"120 fps on a 60 Hz Mac is set up before the game launches. Choosing 120 fps later, while the game runs, needs a restart from here." = "60Hz 的 Mac 要玩 120 fps，必須在遊戲啟動前先設定好；遊戲跑到一半才改選 120 fps，要從這裡重新啟動遊戲才會生效。";
+"For 120 fps, restart the game from the library with 120 fps selected." = "要玩 120 fps，請回到遊戲庫選 120 fps 重新啟動遊戲。";
+"Frame rate" = "幀率";
+"Saved" = "沿用設定";
 
 /* 遊玩中 */
 "Back to game library" = "回到遊戲庫";

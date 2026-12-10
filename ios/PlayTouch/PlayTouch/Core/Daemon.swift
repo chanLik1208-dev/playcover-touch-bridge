@@ -110,13 +110,27 @@ struct StartOptions: Codable, Equatable {
     var inject: String = "minimal"   // "minimal" | "full"
     var headless: Bool = true
     var codec: String = "h264"       // "h264" | "hevc"
+    var fps: Int = 0                 // 0 = 沿用 Mac 上存的串流設定；60 | 120。120 在 60Hz 的 Mac 上要在遊戲啟動前就建好虛擬螢幕，所以得在啟動時選
 
     static let standard = StartOptions()
+
+    init(inject: String = "minimal", headless: Bool = true, codec: String = "h264", fps: Int = 0) {
+        self.inject = inject; self.headless = headless; self.codec = codec; self.fps = fps
+    }
+
+    /// 舊版存檔沒有 fps 欄位：缺的欄位用預設值，不要讓整份選項讀失敗。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inject = (try? c.decode(String.self, forKey: .inject)) ?? "minimal"
+        headless = (try? c.decode(Bool.self, forKey: .headless)) ?? true
+        codec = (try? c.decode(String.self, forKey: .codec)) ?? "h264"
+        fps = (try? c.decode(Int.self, forKey: .fps)) ?? 0
+    }
 
     /// 不認得的值換回預設（舊版存檔、被改過的 UserDefaults）
     func normalized() -> StartOptions {
         StartOptions(inject: ["minimal", "full"].contains(inject) ? inject : "minimal", headless: headless,
-                     codec: ["h264", "hevc"].contains(codec) ? codec : "h264")
+                     codec: ["h264", "hevc"].contains(codec) ? codec : "h264", fps: [0, 60, 120].contains(fps) ? fps : 0)
     }
 }
 
@@ -214,9 +228,9 @@ final class DaemonAPI {
 
     /// 啟動（或接回）遊戲。daemon 會先關掉別的遊戲；同一個遊戲、選項沒變就直接回現有的連線（reused）。
     func start(_ game: GameInfo, options: StartOptions, restart: Bool = false) async throws -> GameSession {
-        struct Body: Encodable { var bundleId: String; var inject: String; var headless: Bool; var codec: String; var restart: Bool }
+        struct Body: Encodable { var bundleId: String; var inject: String; var headless: Bool; var codec: String; var fps: Int; var restart: Bool }
         let o = options.normalized()
-        let body = try JSONEncoder().encode(Body(bundleId: game.bundleId, inject: o.inject, headless: o.headless, codec: o.codec, restart: restart))
+        let body = try JSONEncoder().encode(Body(bundleId: game.bundleId, inject: o.inject, headless: o.headless, codec: o.codec, fps: o.fps, restart: restart))
         let data = try await perform(request(path("/start"), method: "POST", body: body, timeout: 170))
         guard let value = try? JSONDecoder().decode(GameSession.self, from: data) else { throw APIError.badResponse }
         return value

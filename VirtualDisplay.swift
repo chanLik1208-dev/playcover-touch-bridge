@@ -5,6 +5,7 @@
 // Build: xcrun swiftc -O -target arm64-apple-macos14.0 -import-objc-header VirtualDisplayPrivate.h VirtualDisplay.swift -o virtualdisplay
 import Foundation
 import CoreGraphics
+import AppKit
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
@@ -12,6 +13,10 @@ func fail(_ message: String) -> Never {
 }
 
 let args = CommandLine.arguments
+if args.count == 2 && args[1] == "--main-hz" {   // probe: the fastest refresh rate (what UIScreen.maximumFramesPerSecond reports) of the main screen
+    print(NSScreen.main?.maximumFramesPerSecond ?? 0)
+    exit(0)
+}
 guard args.count >= 3, let width = Int(args[1]), let height = Int(args[2]), (200...8192).contains(width), (200...8192).contains(height) else {
     fail("usage: virtualdisplay <width> <height> [hz]")
 }

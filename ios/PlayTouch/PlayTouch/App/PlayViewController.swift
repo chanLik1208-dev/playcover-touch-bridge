@@ -387,6 +387,8 @@ final class PlayViewController: UIViewController {
             })
         }
         menu(fpsButton, fps, Self.fpsChoices, "fps", zero: "-") { $0.fps = $1 }
+        // 遊戲只在啟動時讀螢幕幀率：Mac 是 60Hz 時，遊戲跑到一半才選 120 不會生效
+        fpsButton.menu = UIMenu(title: NSLocalizedString("For 120 fps, restart the game from the library with 120 fps selected.", comment: ""), children: fpsButton.menu?.children ?? [])
         menu(widthButton, width, Self.widthChoices, "px", zero: native) { $0.width = $1 }
         menu(bitrateButton, bitrate, Self.bitrateChoices, "Mbps", zero: auto) { $0.bitrate = $1 }
     }

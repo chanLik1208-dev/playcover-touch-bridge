@@ -36,6 +36,7 @@ extern void ftSetClientWidth(int w);     // FrameTap.m
 #define VP_DEBOUNCE 0.3             // seconds between two resizes
 #define VP_ASPECT_TOLERANCE 0.01    // relative
 
+static int gVpLaunchHz;   // PLAYTOUCH_DISPLAY said the game was launched with a 120 Hz virtual display (0 = no); reported in every status reply
 static BOOL gVpOnVirtual, gVpSaved;   // the window sits on the 120 Hz virtual display (op "display"); its previous frame is kept for the way back
 static CGRect gVpSavedFrame;
 static NSTimeInterval gVpLastApply = -1000;
@@ -98,6 +99,7 @@ NSDictionary *ptViewportInfo(void) {
     }
     [info addEntriesFromDictionary:ftSizeInfo()];
     info[@"adapt"] = @(vpEnabled());
+    info[@"launchDisplayHz"] = @(gVpLaunchHz);
     return info;
 }
 
@@ -169,6 +171,16 @@ NSDictionary *ptViewportApply(NSDictionary *req) {
     return vpReply((int)w, (int)h, reason == nil, reason, NO);
 }
 
+// Moves the window onto a display rect (CG global coordinates, top-left origin) and makes it fill it; remembers the old frame once.
+static void vpMoveToDisplay(id win, NSInteger x, NSInteger y, NSInteger w, NSInteger h) {
+    if (!gVpSaved) { gVpSavedFrame = vpGetRect(win, "frame"); gVpSaved = YES; }
+    double primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;   // NSWindow y runs up from the main display's bottom edge
+    CGRect content = CGRectMake((double)x, primaryHeight - (double)(y + h), (double)w, (double)h);
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(win, sel_registerName("setContentAspectRatio:"), CGSizeMake(w, h));
+    ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), vpRectFor(win, "frameRectForContentRect:", content), YES);
+    gVpOnVirtual = YES;
+}
+
 // {"op":"display","x":..,"y":..,"w":..,"h":..} moves the window onto a display (CG global coordinates, top-left origin) and makes it fill it;
 // {"op":"display","off":true} moves it back to where it was. In-process NSWindow setFrame, no Accessibility permission.
 NSDictionary *ptDisplayApply(NSDictionary *req) {
@@ -182,15 +194,67 @@ NSDictionary *ptDisplayApply(NSDictionary *req) {
         BOOL ok = YES;
         NSInteger x = vpInt(req[@"x"], &ok), y = vpInt(req[@"y"], &ok), w = vpInt(req[@"w"], &ok), h = vpInt(req[@"h"], &ok);
         if (!ok || w < VP_MIN_PX || w > VP_MAX_PX || h < VP_MIN_PX || h > VP_MAX_PX || llabs((long long)x) > 100000 || llabs((long long)y) > 100000) return @{@"error": @"Invalid display"};
-        if (!gVpSaved) { gVpSavedFrame = vpGetRect(win, "frame"); gVpSaved = YES; }
-        double primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;   // NSWindow y runs up from the main display's bottom edge
-        CGRect content = CGRectMake((double)x, primaryHeight - (double)(y + h), (double)w, (double)h);
-        ((void (*)(id, SEL, CGSize))objc_msgSend)(win, sel_registerName("setContentAspectRatio:"), CGSizeMake(w, h));
-        ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), vpRectFor(win, "frameRectForContentRect:", content), YES);
-        gVpOnVirtual = YES;
+        vpMoveToDisplay(win, x, y, w, h);
     }
     NSMutableDictionary *r = [@{@"ok": @YES, @"display": @{@"virtual": @(gVpOnVirtual)}} mutableCopy];
     [r addEntriesFromDictionary:ptViewportInfo()];
     return r;
+}
+
+// ---- launch-time 120 Hz: PLAYTOUCH_DISPLAY="x,y,w,h,hz" (host.py created the virtual display BEFORE starting the game) ----
+// A Unity game reads the screen's maximum frame rate once at launch, so (1) the first game window is moved onto the virtual display as
+// soon as it exists, and (2) UIScreen.maximumFramesPerSecond answers hz and every CADisplayLink the game creates is allowed to run at hz.
+typedef struct { float minimum, maximum, preferred; } VpFrameRateRange;   // same layout as CAFrameRateRange
+static CGRect gVpLaunchRect;
+static BOOL gVpLaunchMoved, gVpLinkLogged;
+static id (*vpOrigClassLink)(id, SEL, id, SEL), (*vpOrigScreenLink)(id, SEL, id, SEL);
+
+static NSInteger vpHookMaxFps(id self, SEL _cmd) { return gVpLaunchHz; }
+
+static id vpAllowHz(id link) {
+    if (!link) return link;
+    SEL rangeSel = sel_registerName("setPreferredFrameRateRange:"), fpsSel = sel_registerName("setPreferredFramesPerSecond:");
+    if ([link respondsToSelector:rangeSel]) ((void (*)(id, SEL, VpFrameRateRange))objc_msgSend)(link, rangeSel, (VpFrameRateRange){30, (float)gVpLaunchHz, (float)gVpLaunchHz});
+    if ([link respondsToSelector:fpsSel]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(link, fpsSel, gVpLaunchHz);
+    if (!gVpLinkLogged) { gVpLinkLogged = YES; fprintf(stderr, "[PlayTouch] CADisplayLink created by the game: allowed up to %d fps\n", gVpLaunchHz); }
+    return link;
+}
+static id vpHookClassLink(id self, SEL _cmd, id target, SEL sel) { return vpAllowHz(vpOrigClassLink(self, _cmd, target, sel)); }
+static id vpHookScreenLink(id self, SEL _cmd, id target, SEL sel) { return vpAllowHz(vpOrigScreenLink(self, _cmd, target, sel)); }
+
+static void vpLaunchTryMove(void) {
+    if (gVpLaunchMoved || !vpEnabled()) return;
+    id win = vpGameWindow();
+    if (!win) return;
+    gVpLaunchMoved = YES;
+    vpMoveToDisplay(win, (NSInteger)gVpLaunchRect.origin.x, (NSInteger)gVpLaunchRect.origin.y, (NSInteger)gVpLaunchRect.size.width, (NSInteger)gVpLaunchRect.size.height);
+    fprintf(stderr, "[PlayTouch] first game window moved onto the %dHz virtual display\n", gVpLaunchHz);
+}
+
+__attribute__((constructor)) static void vpLaunchDisplayInit(void) {
+    const char *token = getenv("PLAYTOUCH_TOKEN"), *spec = getenv("PLAYTOUCH_DISPLAY");
+    if (!token || strlen(token) < 32 || !spec) return;   // same gate as TouchBridge.m
+    long x, y, w, h; int hz;
+    if (sscanf(spec, "%ld,%ld,%ld,%ld,%d", &x, &y, &w, &h, &hz) != 5 || hz < 120 || hz > 480 || w < VP_MIN_PX || w > VP_MAX_PX || h < VP_MIN_PX || h > VP_MAX_PX) return;
+    gVpLaunchHz = hz;
+    gVpLaunchRect = CGRectMake((double)x, (double)y, (double)w, (double)h);
+    Method m = class_getInstanceMethod(NSClassFromString(@"UIScreen"), sel_registerName("maximumFramesPerSecond"));
+    if (m) { method_setImplementation(m, (IMP)vpHookMaxFps); fprintf(stderr, "[PlayTouch] UIScreen.maximumFramesPerSecond now answers %d\n", hz); }
+    else fprintf(stderr, "[PlayTouch] UIScreen.maximumFramesPerSecond not found\n");
+    Method cm = class_getClassMethod(NSClassFromString(@"CADisplayLink"), sel_registerName("displayLinkWithTarget:selector:"));
+    if (cm) { vpOrigClassLink = (void *)method_getImplementation(cm); method_setImplementation(cm, (IMP)vpHookClassLink); }
+    Method sm = class_getInstanceMethod(NSClassFromString(@"UIScreen"), sel_registerName("displayLinkWithTarget:selector:"));
+    if (sm) { vpOrigScreenLink = (void *)method_getImplementation(sm); method_setImplementation(sm, (IMP)vpHookScreenLink); }
+    dispatch_async(dispatch_get_main_queue(), ^{   // by now NSApp exists; move the window as early as possible, before the first frames
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        for (NSString *name in @[@"NSWindowDidBecomeKeyNotification", @"NSWindowDidBecomeMainNotification", @"NSWindowDidUpdateNotification", @"NSWindowDidExposeNotification"])
+            [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { vpLaunchTryMove(); }];
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 60;
+        [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) {
+            vpLaunchTryMove();
+            if (gVpLaunchMoved || NSProcessInfo.processInfo.systemUptime > deadline) [t invalidate];
+        }];
+        vpLaunchTryMove();
+    });
 }
 #endif
