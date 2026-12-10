@@ -26,6 +26,8 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <mach/mach_time.h>
+#import <QuartzCore/QuartzCore.h>
 
 extern NSDictionary *ftSizeInfo(void);   // FrameTap.m
 extern void ftSetClientWidth(int w);     // FrameTap.m
@@ -80,6 +82,7 @@ static CGSize vpContentSize(id w) { return vpGetRect(vpGetId(w, "contentView"), 
 static NSDictionary *vpSize(double w, double h) { return @{@"w": @((long)lround(w)), @"h": @((long)lround(h))}; }
 
 // Window content size in points + the sizes FrameTap sees. Merged into every status reply by TouchBridge.m.
+static NSArray *vpLinkInfo(void);
 NSDictionary *ptViewportInfo(void) {
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     id w = vpGameWindow();
@@ -100,6 +103,7 @@ NSDictionary *ptViewportInfo(void) {
     [info addEntriesFromDictionary:ftSizeInfo()];
     info[@"adapt"] = @(vpEnabled());
     info[@"launchDisplayHz"] = @(gVpLaunchHz);
+    if (gVpLaunchHz) info[@"displayLinks"] = vpLinkInfo();
     return info;
 }
 
@@ -211,6 +215,250 @@ static id (*vpOrigClassLink)(id, SEL, id, SEL), (*vpOrigScreenLink)(id, SEL, id,
 
 static NSInteger vpHookMaxFps(id self, SEL _cmd) { return gVpLaunchHz; }
 
+// ---- display links ----
+// Hypothesis: on Mac Catalyst a plain CADisplayLink is driven by the MAIN display (60 Hz panel), whatever display the window is on.
+// So every link the game creates is replaced by (1) -[NSView displayLinkWithTarget:selector:] of the game window's content view (follows the
+// view's screen), else (2) -[NSScreen displayLinkWithTarget:selector:] of the virtual display, else (3) a plain link that is rebound to (1)/(2)
+// as soon as the window exists (the game holds a PTVpLink forwarding object meanwhile), else (4) when AppKit has no such API: a CVDisplayLink
+// bound to the virtual display that drives the target on the main thread (PTVpLink supplies timestamp / targetTimestamp / duration).
+// The target is always wrapped (PTVpTarget) so the real callback rate can be counted: logged every 5 s for 30 s and shown in the status reply.
+static __thread BOOL tVpInternal;   // set while WE call AppKit's link factories (they may call the hooked UIKit ones internally)
+static NSMutableArray *gVpStats;
+static NSHashTable *gVpPending;     // PTVpLink objects still on a plain link, waiting for the window
+static int gVpLinkSeq;
+
+typedef int32_t (*VpCVCallback)(void *link, const void *now, const void *out, uint64_t flagsIn, uint64_t *flagsOut, void *ctx);
+typedef struct { uint32_t version; int32_t videoTimeScale; int64_t videoTime; uint64_t hostTime; double rateScalar; int64_t videoRefreshPeriod; uint8_t smpte[24]; uint64_t flags, reserved; } VpCVTime;
+
+static double vpHostSeconds(uint64_t host) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)host * tb.numer / tb.denom / 1e9;
+}
+
+@interface PTVpStat : NSObject { @public int idx; NSString *path, *desc; __weak id subject; int64_t count, last; double hz, lastT; BOOL dead; } @end
+@implementation PTVpStat @end
+
+@interface PTVpTarget : NSObject { @public id target; SEL sel; __weak id owner; PTVpStat *stat; }
+- (void)ptTick:(id)link;
+@end
+@implementation PTVpTarget
+- (void)ptTick:(id)link {
+    __atomic_fetch_add(&stat->count, 1, __ATOMIC_RELAXED);
+    id who = owner ?: link;   // a forwarding object keeps the game's own object identity
+    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, who);
+}
+@end
+
+@class PTVpLink;
+@interface PTVpCVBox : NSObject { @public __weak PTVpLink *link; int pending; float pref; uint64_t n; double prevTarget; } @end
+@implementation PTVpCVBox @end
+
+static id vpVirtualScreen(void) {
+    Class sc = NSClassFromString(@"NSScreen");
+    CGDirectDisplayID want = 0; CGDirectDisplayID ids[16]; uint32_t n = 0;
+    if (CGGetActiveDisplayList(16, ids, &n)) return nil;
+    for (uint32_t i = 0; i < n; i++) {
+        CGRect b = CGDisplayBounds(ids[i]);
+        if (fabs(b.origin.x - gVpLaunchRect.origin.x) < 1 && fabs(b.origin.y - gVpLaunchRect.origin.y) < 1 && fabs(b.size.width - gVpLaunchRect.size.width) < 1 && fabs(b.size.height - gVpLaunchRect.size.height) < 1) want = ids[i];
+    }
+    if (!want || !sc) return nil;
+    for (id screen in vpGetId(sc, "screens"))
+        if ([[vpGetId(screen, "deviceDescription") objectForKey:@"NSScreenNumber"] unsignedIntValue] == want) return screen;
+    return nil;
+}
+static CGDirectDisplayID vpVirtualDisplayID(void) {
+    CGDirectDisplayID ids[16]; uint32_t n = 0;
+    if (CGGetActiveDisplayList(16, ids, &n)) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CGRect b = CGDisplayBounds(ids[i]);
+        if (fabs(b.origin.x - gVpLaunchRect.origin.x) < 1 && fabs(b.origin.y - gVpLaunchRect.origin.y) < 1 && fabs(b.size.width - gVpLaunchRect.size.width) < 1 && fabs(b.size.height - gVpLaunchRect.size.height) < 1) return ids[i];
+    }
+    return 0;
+}
+
+static id vpAppKitLink(id owner, id target, SEL sel) {
+    SEL s = sel_registerName("displayLinkWithTarget:selector:");
+    if (!owner || ![owner respondsToSelector:s]) return nil;
+    tVpInternal = YES;
+    id l = ((id (*)(id, SEL, id, SEL))objc_msgSend)(owner, s, target, sel);
+    tVpInternal = NO;
+    return l;
+}
+static BOOL vpAppKitLinkAPI(void) {
+    SEL s = sel_registerName("displayLinkWithTarget:selector:");
+    return [NSClassFromString(@"NSView") instancesRespondToSelector:s] || [NSClassFromString(@"NSScreen") instancesRespondToSelector:s];
+}
+// Main thread only. Returns a link bound to the window's view / the virtual screen, or nil.
+static id vpAcquireLink(id target, SEL sel, NSString **path) {
+    if (!NSThread.isMainThread) return nil;
+    const char *mode = getenv("PLAYTOUCH_LINKMODE");
+    if (mode && !strcmp(mode, "cv")) return nil;   // test switch: force the CVDisplayLink path
+    id win = vpGameWindow(), l = win ? vpAppKitLink(vpGetId(win, "contentView"), target, sel) : nil;
+    if (l) { *path = @"NSView"; return l; }
+    l = vpAppKitLink(vpVirtualScreen(), target, sel);
+    if (l) *path = @"NSScreen(virtual)";
+    return l;
+}
+
+@interface PTVpLink : NSObject {
+@public
+    id real; PTVpTarget *thunk; PTVpStat *stat;
+    NSMutableArray *loops;   // [runloop, mode] pairs the game asked for
+    BOOL paused, invalid, haveRange; VpFrameRateRange range; NSInteger fps;
+    void *cv; PTVpCVBox *box; BOOL cvRunning;
+    double ts, tts, dur;
+}
+- (void)cvTickTimestamp:(double)t target:(double)tt duration:(double)d box:(PTVpCVBox *)b;
+- (BOOL)rebind;
+- (BOOL)setupCV;
+@end
+static int32_t vpCVCallback(void *cv, const void *nowP, const void *outP, uint64_t fin, uint64_t *fout, void *ctx) {
+    PTVpCVBox *box = (__bridge PTVpCVBox *)ctx;
+    const VpCVTime *out = outP;
+    PTVpLink *l = box->link;
+    if (!l || out->videoRefreshPeriod <= 0 || out->videoTimeScale <= 0) return 0;
+    double period = (double)out->videoRefreshPeriod / out->videoTimeScale, nominal = 1 / period;
+    int div = box->pref > 0 ? MAX(1, (int)lround(nominal / box->pref)) : 1;
+    if (box->n++ % (uint64_t)div) return 0;
+    if (__atomic_exchange_n(&box->pending, 1, __ATOMIC_ACQ_REL)) return 0;   // previous tick not consumed yet: never queue a backlog
+    double target = vpHostSeconds(out->hostTime), dur = period * div;
+    dispatch_async(dispatch_get_main_queue(), ^{ [box->link cvTickTimestamp:target - dur target:target duration:dur box:box]; });
+    return 0;
+}
+
+static int32_t (*vpCVCreateD)(CGDirectDisplayID, void **), (*vpCVSetCb)(void *, VpCVCallback, void *), (*vpCVStart)(void *), (*vpCVStop)(void *);
+static void (*vpCVRelease)(void *);
+
+@implementation PTVpLink
+- (instancetype)init { if ((self = [super init])) loops = [NSMutableArray array]; return self; }
+- (BOOL)setupCV {
+    vpCVCreateD = dlsym(RTLD_DEFAULT, "CVDisplayLinkCreateWithCGDisplay"); vpCVSetCb = dlsym(RTLD_DEFAULT, "CVDisplayLinkSetOutputCallback");
+    vpCVStart = dlsym(RTLD_DEFAULT, "CVDisplayLinkStart"); vpCVStop = dlsym(RTLD_DEFAULT, "CVDisplayLinkStop"); vpCVRelease = dlsym(RTLD_DEFAULT, "CVDisplayLinkRelease");
+    CGDirectDisplayID d = vpVirtualDisplayID();
+    if (!vpCVCreateD || !vpCVSetCb || !vpCVStart || !vpCVStop || !vpCVRelease || !d) return NO;
+    box = [PTVpCVBox new]; box->link = self;
+    if (vpCVCreateD(d, &cv) != 0 || !cv) { cv = NULL; return NO; }
+    vpCVSetCb(cv, vpCVCallback, (__bridge void *)box);   // box is kept alive by self
+    return YES;
+}
+- (void)updatePref { if (box) box->pref = haveRange && range.preferred > 0 ? range.preferred : (fps > 0 ? (float)fps : 0); }
+- (void)cvTickTimestamp:(double)t target:(double)tt duration:(double)d box:(PTVpCVBox *)b {
+    __atomic_store_n(&b->pending, 0, __ATOMIC_RELEASE);
+    if (invalid || paused || !cvRunning) return;
+    ts = t; tts = tt; dur = d;
+    [thunk ptTick:self];
+}
+- (void)teardownCV {
+    if (cv) { if (cvRunning) vpCVStop(cv); vpCVRelease(cv); cv = NULL; }
+    cvRunning = NO;
+}
+// Called on the main thread: moves a plain link onto an AppKit link (same target / selector / settings / run loops).
+- (BOOL)rebind {
+    NSString *path = nil;
+    id nl = vpAcquireLink(thunk, @selector(ptTick:), &path);
+    if (!nl) return NO;
+    SEL rs = sel_registerName("setPreferredFrameRateRange:"), fs = sel_registerName("setPreferredFramesPerSecond:");
+    if (haveRange && [nl respondsToSelector:rs]) ((void (*)(id, SEL, VpFrameRateRange))objc_msgSend)(nl, rs, range);
+    if (fps && [nl respondsToSelector:fs]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(nl, fs, fps);
+    if (paused) ((void (*)(id, SEL, BOOL))objc_msgSend)(nl, sel_registerName("setPaused:"), YES);
+    for (NSArray *p in loops) ((void (*)(id, SEL, id, id))objc_msgSend)(nl, sel_registerName("addToRunLoop:forMode:"), p[0], p[1]);
+    id old = real;
+    real = nl;
+    [old invalidate];
+    stat->path = path;
+    fprintf(stderr, "[PlayTouch] display link #%d rebound to %s after the window appeared\n", stat->idx, path.UTF8String);
+    return YES;
+}
+- (void)addToRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)m {
+    [loops addObject:@[rl, m]];
+    if (real) [real addToRunLoop:rl forMode:m];
+    else if (cv && !cvRunning && !invalid) { cvRunning = YES; vpCVStart(cv); }   // the CV thread dispatches to the main queue whatever run loop was asked for
+}
+- (void)removeFromRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)m {
+    for (NSArray *p in [loops copy]) if (p[0] == rl && [p[1] isEqual:m]) { [loops removeObject:p]; break; }
+    if (real) [real removeFromRunLoop:rl forMode:m];
+    else if (!loops.count) [self teardownCV];
+}
+- (void)invalidate { invalid = YES; stat->dead = YES; [loops removeAllObjects]; [real invalidate]; [self teardownCV]; }
+- (void)setPaused:(BOOL)p { paused = p; if (real) [real setPaused:p]; }
+- (BOOL)isPaused { return paused; }
+- (void)setPreferredFrameRateRange:(VpFrameRateRange)r {
+    range = r; haveRange = YES; [self updatePref];
+    SEL s = sel_registerName("setPreferredFrameRateRange:");
+    if (real && [real respondsToSelector:s]) ((void (*)(id, SEL, VpFrameRateRange))objc_msgSend)(real, s, r);
+}
+- (VpFrameRateRange)preferredFrameRateRange {
+    SEL s = sel_registerName("preferredFrameRateRange");
+    if (real && [real respondsToSelector:s]) return ((VpFrameRateRange (*)(id, SEL))objc_msgSend)(real, s);
+    return haveRange ? range : (VpFrameRateRange){0, 0, 0};
+}
+- (void)setPreferredFramesPerSecond:(NSInteger)f {
+    fps = f; [self updatePref];
+    SEL s = sel_registerName("setPreferredFramesPerSecond:");
+    if (real && [real respondsToSelector:s]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(real, s, f);
+}
+- (NSInteger)preferredFramesPerSecond { return fps; }
+- (CFTimeInterval)timestamp { return real ? [(CADisplayLink *)real timestamp] : ts; }
+- (CFTimeInterval)targetTimestamp { return real ? [(CADisplayLink *)real targetTimestamp] : tts; }
+- (CFTimeInterval)duration { return real ? [(CADisplayLink *)real duration] : dur; }
+- (id)forwardingTargetForSelector:(SEL)s { return [real respondsToSelector:s] ? real : nil; }
+- (BOOL)respondsToSelector:(SEL)s { return [super respondsToSelector:s] || [real respondsToSelector:s] || [NSClassFromString(@"CADisplayLink") instancesRespondToSelector:s]; }
+- (BOOL)isKindOfClass:(Class)c { return [super isKindOfClass:c] || [NSClassFromString(@"CADisplayLink") isSubclassOfClass:c]; }
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)s {
+    return [super methodSignatureForSelector:s] ?: [NSClassFromString(@"CADisplayLink") instanceMethodSignatureForSelector:s] ?: [NSMethodSignature signatureWithObjCTypes:"v@:"];
+}
+- (void)forwardInvocation:(NSInvocation *)inv {   // an API the game uses that we do not model: harmless zero result
+    NSUInteger n = inv.methodSignature.methodReturnLength;
+    if (n) { void *z = calloc(1, n); [inv setReturnValue:z]; free(z); }
+}
+- (void)dealloc { [self teardownCV]; }
+@end
+
+static NSArray *vpLinkInfo(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    @synchronized (gVpStats ?: (id)NSNull.null) {
+        for (PTVpStat *st in gVpStats) {
+            id sub = st->subject;
+            if (!sub || st->dead) continue;
+            SEL rs = sel_registerName("preferredFrameRateRange"), fs = sel_registerName("preferredFramesPerSecond");
+            float pref = 0;
+            if ([sub respondsToSelector:rs]) pref = ((VpFrameRateRange (*)(id, SEL))objc_msgSend)(sub, rs).preferred;
+            if (pref <= 0 && [sub respondsToSelector:fs]) pref = (float)((NSInteger (*)(id, SEL))objc_msgSend)(sub, fs);
+            [out addObject:@{@"hz": @(round(st->hz * 10) / 10), @"preferred": @(pref), @"path": st->path ?: @"?"}];
+        }
+    }
+    return out;
+}
+
+static void vpLinkSamplerStart(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __block int ticks = 0;
+            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, 20 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(t, ^{
+                ticks++;
+                for (PTVpLink *w in gVpPending.allObjects) if (!w->invalid && [w rebind]) [gVpPending removeObject:w];
+                NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+                @synchronized (gVpStats) {
+                    for (PTVpStat *st in gVpStats) {
+                        int64_t c = __atomic_load_n(&st->count, __ATOMIC_RELAXED);
+                        if (st->lastT > 0 && now > st->lastT) st->hz = (double)(c - st->last) / (now - st->lastT);
+                        st->last = c; st->lastT = now;
+                        id sub = st->subject;
+                        if (ticks % 5 == 0 && ticks <= 30 && sub && !st->dead)
+                            fprintf(stderr, "[PlayTouch] display link #%d [%s]: %.1f Hz (%s)\n", st->idx, st->path.UTF8String, st->hz, st->desc.UTF8String);
+                    }
+                }
+            });
+            dispatch_resume(t);
+            static dispatch_source_t keep; keep = t;
+        });
+    });
+}
+
 static id vpAllowHz(id link) {
     if (!link) return link;
     SEL rangeSel = sel_registerName("setPreferredFrameRateRange:"), fpsSel = sel_registerName("setPreferredFramesPerSecond:");
@@ -219,8 +467,38 @@ static id vpAllowHz(id link) {
     if (!gVpLinkLogged) { gVpLinkLogged = YES; fprintf(stderr, "[PlayTouch] CADisplayLink created by the game: allowed up to %d fps\n", gVpLaunchHz); }
     return link;
 }
-static id vpHookClassLink(id self, SEL _cmd, id target, SEL sel) { return vpAllowHz(vpOrigClassLink(self, _cmd, target, sel)); }
-static id vpHookScreenLink(id self, SEL _cmd, id target, SEL sel) { return vpAllowHz(vpOrigScreenLink(self, _cmd, target, sel)); }
+
+static id vpCreateLink(id (*orig)(id, SEL, id, SEL), id self, SEL cmd, id target, SEL sel) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gVpStats = [NSMutableArray array]; gVpPending = [NSHashTable weakObjectsHashTable]; });
+    PTVpStat *st = [PTVpStat new];
+    PTVpTarget *thunk = [PTVpTarget new];
+    thunk->target = target; thunk->sel = sel; thunk->stat = st;
+    @synchronized (gVpStats) { st->idx = ++gVpLinkSeq; st->desc = [NSString stringWithFormat:@"%@/%@", NSStringFromClass([target class]), NSStringFromSelector(sel)]; [gVpStats addObject:st]; }
+    SEL tick = @selector(ptTick:);
+    NSString *path = nil;
+    id real = vpAcquireLink(thunk, tick, &path), result;
+    if (real) {   // the game gets the AppKit link itself: identity, timestamp, paused ... all native
+        st->path = path; st->subject = real; result = vpAllowHz(real);
+    } else {
+        PTVpLink *w = [PTVpLink new];
+        w->thunk = thunk; w->stat = st; thunk->owner = w; st->subject = w;
+        const char *mode = getenv("PLAYTOUCH_LINKMODE");
+        BOOL wantCV = (mode && !strcmp(mode, "cv")) || !vpAppKitLinkAPI();
+        if (wantCV && [w setupCV]) { st->path = @"CVDisplayLink"; }
+        else {
+            w->real = orig(self, cmd, thunk, tick);   // plain link for now (no window yet / not on the main thread); rebound later
+            st->path = @"plain (pending rebind)";
+            @synchronized (gVpPending) { [gVpPending addObject:w]; }
+        }
+        result = vpAllowHz(w);
+    }
+    fprintf(stderr, "[PlayTouch] display link #%d (%s) created via %s\n", st->idx, st->desc.UTF8String, st->path.UTF8String);
+    vpLinkSamplerStart();
+    return result;
+}
+static id vpHookClassLink(id self, SEL _cmd, id target, SEL sel) { return tVpInternal ? vpOrigClassLink(self, _cmd, target, sel) : vpCreateLink(vpOrigClassLink, self, _cmd, target, sel); }
+static id vpHookScreenLink(id self, SEL _cmd, id target, SEL sel) { return tVpInternal ? vpOrigScreenLink(self, _cmd, target, sel) : vpCreateLink(vpOrigScreenLink, self, _cmd, target, sel); }
 
 static void vpLaunchTryMove(void) {
     if (gVpLaunchMoved || !vpEnabled()) return;
@@ -229,6 +507,7 @@ static void vpLaunchTryMove(void) {
     gVpLaunchMoved = YES;
     vpMoveToDisplay(win, (NSInteger)gVpLaunchRect.origin.x, (NSInteger)gVpLaunchRect.origin.y, (NSInteger)gVpLaunchRect.size.width, (NSInteger)gVpLaunchRect.size.height);
     fprintf(stderr, "[PlayTouch] first game window moved onto the %dHz virtual display\n", gVpLaunchHz);
+    for (PTVpLink *w in gVpPending.allObjects) if (!w->invalid && [w rebind]) [gVpPending removeObject:w];   // links created before the window existed
 }
 
 __attribute__((constructor)) static void vpLaunchDisplayInit(void) {
