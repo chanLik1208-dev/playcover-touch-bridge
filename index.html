@@ -99,7 +99,7 @@ function latencyUs(displayUs,offset,ptsBaseUs,pts){return displayUs+offset-(ptsB
 // ---- debug overlay (toolbar button cycles off / one line / full; pointer-events:none so it never takes touches) ----
 const dbgEl=document.querySelector('#dbg'),dbgBtn=document.querySelector('#dbgBtn');
 let dbgMode=Number(localStorage.getItem('playtouch-debug'))||0;
-const dbg={bytes:[],pkts:[],keys:0,late:0,decErr:0,sync:ClockSync(),touch:Rolling(50),lat:Rolling(100),ptsBase:0,mac:null,id:'web-'+Math.random().toString(36).slice(2,8)};
+const dbg={dec:null,bytes:[],pkts:[],keys:0,late:0,decErr:0,sync:ClockSync(),touch:Rolling(50),lat:Rolling(100),ptsBase:0,mac:null,id:'web-'+Math.random().toString(36).slice(2,8)};
 function dbgRx(n){const t=performance.now();dbg.bytes.push([t,n]);while(dbg.bytes.length&&t-dbg.bytes[0][0]>3000)dbg.bytes.shift()}
 function dbgPkt(){const t=performance.now();dbg.pkts.push(t);while(dbg.pkts.length&&t-dbg.pkts[0]>3000)dbg.pkts.shift()}
 const r1=x=>x==null||!Number.isFinite(x)?null:Math.round(x*10)/10,usToMs=x=>x==null?null:r1(x/1000);
@@ -107,7 +107,10 @@ function dbgSnapshot(){const t=performance.now(),proto=location.protocol==='http
 return{transport:native?proto+' chunked /stream':proto+' JPEG long-poll',codec:native?activeCodec:'jpeg',stream:native?{w:screenCanvas.width,h:screenCanvas.height}:{w:video.naturalWidth,h:video.naturalHeight},render:hostInfo&&hostInfo.drawable||null,targetFps:targetFPS,
 rxFps:r1(dbg.pkts.filter(x=>t-x<2000).length/2),drawFps:displayFPS,kbps:Math.round(bytes*8/1000/2),keyframes:dbg.keys,late:dbg.late,decoderErrors:dbg.decErr,
 rttMs:{median:usToMs(dbg.sync.rttMedian()),best:usToMs(dbg.sync.rtt()),n:dbg.sync.count()},touchMs:{median:r1(dbg.touch.median()),p95:r1(dbg.touch.p95()),n:dbg.touch.count()},
-latencyMs:{median:r1(dbg.lat.median()),p95:r1(dbg.lat.p95()),n:dbg.lat.count(),errorMs:usToMs(dbg.sync.rtt()==null?null:dbg.sync.rtt()/2)},hostWindow:hostInfo&&hostInfo.window||null}}
+latencyMs:{median:r1(dbg.lat.median()),p95:r1(dbg.lat.p95()),n:dbg.lat.count(),errorMs:usToMs(dbg.sync.rtt()==null?null:dbg.sync.rtt()/2)},hostWindow:hostInfo&&hostInfo.window||null,sizes:dbgSizes()}}
+function dbgSizes(){const dpr=window.devicePixelRatio||1,sr=stage.getBoundingClientRect(),cr=contentRect(),q=x=>Math.round(x*10)/10;
+return{view:{w:innerWidth,h:innerHeight},scale:dpr,viewPx:{w:Math.round(innerWidth*dpr),h:Math.round(innerHeight*dpr)},decoded:dbg.dec?{w:dbg.dec.w,h:dbg.dec.h}:null,decodedColour:dbg.dec&&dbg.dec.cs||null,
+contentRect:{x:q(cr.left),y:q(cr.top),w:q(cr.width),h:q(cr.height)},barsPx:{x:q((cr.left-sr.left)*dpr),y:q((cr.top-sr.top)*dpr)}}}
 const fmt=(x,u='')=>x==null?'-':x+u;
 function dbgText(){const s=dbgSnapshot(),sz=o=>o&&o.w?o.w+'×'+o.h:'?',m=dbg.mac,e=s.latencyMs;
 if(dbgMode===1)return[s.codec.toUpperCase(),sz(s.stream),fmt(s.rxFps)+'/'+s.targetFps+'fps',s.kbps+'kbps','rtt '+fmt(s.rttMs.median,'ms'),'touch '+fmt(s.touchMs.median,'ms'),'e2e ~'+fmt(e.median,'ms')].join(' · ');
@@ -117,7 +120,10 @@ const lines=['Transport  '+s.transport,'Video      '+s.codec.toUpperCase()+' '+s
 'Latency    capture→display median '+fmt(e.median)+' / p95 '+fmt(e.p95,' ms')+'  ESTIMATE ±'+fmt(e.errorMs,' ms')+' (clock sync, RTT/2)'];
 if(m&&m.encoderMs)lines.push('Mac        encode avg '+m.encoderMs.avg+' / p95 '+m.encoderMs.p95+' ms · capture→send '+m.captureToSendMs.avg+' / '+m.captureToSendMs.p95+' ms · '+m.encoderFps+' fps · busy skips '+m.skippedBusy+' · backpressure drops '+m.droppedBackpressure);
 else lines.push('Mac        '+(native?'waiting for stats…':'no encoder stats in minimal mode'));
-if(s.hostWindow)lines.push('Window     Mac window '+sz(s.hostWindow));
+const z=s.sizes,v=m&&m.video,enc=v&&v.encoder,cs=z.decodedColour;
+if(m&&m.window)lines.push('Window     Mac window '+sz(m.window)+' pt = '+sz(m.windowPx)+' px (x'+m.backingScale+')  drawable '+sz(m.drawable)+'  encoded '+sz(m.encoded));
+lines.push('Client     view '+z.view.w+'×'+z.view.h+' x'+z.scale+' = '+sz(z.viewPx)+' px · decoded '+sz(z.decoded)+' · touch rect '+z.contentRect.w+'×'+z.contentRect.h+' @'+z.contentRect.x+','+z.contentRect.y+' · letterbox '+z.barsPx.x+'/'+z.barsPx.y+' px (x/y per side)');
+if(v)lines.push('Colour     game '+fmt(v.srcFormat)+' '+fmt(v.srcBitsPerChannel)+'-bit'+(v.hdr?' HDR/10-bit':' SDR')+(v.clampedToSDR?' (clamped to SDR)':'')+' · layer '+fmt(v.layerColorSpace)+(enc?' · encoder '+enc.codec.toUpperCase()+' '+fmt(enc.profile)+' L'+fmt(enc.level)+' '+fmt(enc.chroma)+' '+fmt(enc.bitDepth)+'-bit '+enc.range+' · tags '+enc.primaries+'/'+enc.transfer+'/'+enc.matrix:'')+(cs?' · decoded '+cs.primaries+'/'+cs.transfer+'/'+cs.matrix+' '+(cs.fullRange?'full':'limited'):''));
 return lines.join('\n')}
 function dbgApply(){dbgEl.hidden=dbgMode===0;dbgBtn.textContent='Debug: '+['off','line','full'][dbgMode];try{localStorage.setItem('playtouch-debug',String(dbgMode))}catch(e){}if(dbgMode)dbgRender()}
 function dbgRender(){dbgEl.textContent=dbgText()}
@@ -174,6 +180,7 @@ let activeCodec='h264',codecFallbackDone=false;
 async function hevcSupported(){try{return !!window.VideoDecoder&&(await VideoDecoder.isConfigSupported({codec:'hvc1.1.6.L93.B0'})).supported}catch(e){return false}}
 async function fallbackToH264(reason){if(codecFallbackDone)return;codecFallbackDone=true;notice(reason+' Keeping H.264.');document.querySelector('#codec').value='h264';try{const r=await fetch('/settings',{headers}),s=(await r.json()).settings;s.codec='h264';await fetch('/settings',{method:'POST',headers,body:JSON.stringify(s)})}catch(e){}codecFallbackDone=false}
 // config packet payload: [codec id: 1 = H.264, 2 = HEVC] + Annex-B parameter sets; older hosts send plain Annex-B (first byte 0) = H.264.
+// colorSpace below = the tags the Mac encoder writes (BT.709, video range), so web and iOS read the colours identically
 function configure(payload){let hevc=false;if(payload[0]!==0){hevc=payload[0]===2;payload=payload.subarray(1)}
 const nals=splitAnnexB(payload);let codec,avcC;
 if(hevc){const t=x=>(x[0]>>1)&63,vps=nals.find(x=>t(x)===32),sps=nals.find(x=>t(x)===33),pps=nals.find(x=>t(x)===34);if(!vps||!sps||!pps)return;({codec,description:avcC}=hevcConfig(vps,sps,pps))}
@@ -184,10 +191,10 @@ const key=(hevc?'h':'a')+Array.from(payload).join();if(key===cfgKey&&decoder&&de
 if(decoder&&decoder.state!=='closed')decoder.close();
 activeCodec=hevc?'hevc':'h264';
 decoder=new VideoDecoder({output:onFrame,error:e=>{dbg.decErr++;state.textContent='Decoder: '+e.message;decoder=null;cfgKey='';needKey=true;if(activeCodec==='hevc')fallbackToH264('HEVC decoding failed: '+e.message);else requestKeyframe()}});
-decoder.configure({codec,description:avcC,optimizeForLatency:true});cfgKey=key;needKey=true}
+decoder.configure({codec,description:avcC,optimizeForLatency:true,colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}});cfgKey=key;needKey=true}
 function onFrame(frame){if(pendingFrame){pendingFrame.close();dbg.late++}pendingFrame=frame;if(!paintHandle)paintHandle=requestAnimationFrame(paint)}
 function paint(){paintHandle=0;const f=pendingFrame;pendingFrame=null;if(!f)return;try{if(dbgMode&&dbg.sync.count()){const lat=latencyUs(performance.now()*1000,dbg.sync.offset(),dbg.ptsBase,f.timestamp)/1000;if(lat>=0&&lat<10000)dbg.lat.add(lat)}   // display time = when the frame is drawn
-const w=f.displayWidth,h=f.displayHeight;if(screenCanvas.width!==w||screenCanvas.height!==h){screenCanvas.width=w;screenCanvas.height=h}if(Math.abs(frameAspect-w/h)>.001){frameAspect=w/h;ratio=frameAspect;fit()}screenCtx.drawImage(f,0,0);drawnFrames++}finally{f.close()}}
+const w=f.displayWidth,h=f.displayHeight;if(screenCanvas.width!==w||screenCanvas.height!==h){screenCanvas.width=w;screenCanvas.height=h}if(Math.abs(frameAspect-w/h)>.001){frameAspect=w/h;ratio=frameAspect;fit()}screenCtx.drawImage(f,0,0);drawnFrames++;if(dbgMode){const c=f.colorSpace;dbg.dec={w:w,h:h,cs:c?{primaries:c.primaries,transfer:c.transfer,matrix:c.matrix,fullRange:c.fullRange}:null}}}finally{f.close()}}
 function handlePacket(type,pts,payload){if(type===0)return configure(payload);if(type!==1&&type!==2)return;dbgPkt();if(type===1)dbg.keys++;if(!decoder||decoder.state!=='configured')return;if(type===1)needKey=false;else if(needKey)return;
 if(type===2&&decoder.decodeQueueSize>6){dbg.late++;needKey=true;requestKeyframe();return}
 try{decoder.decode(new EncodedVideoChunk({type:type===1?'key':'delta',timestamp:pts,data:toAVCC(payload)}))}catch(e){dbg.decErr++;needKey=true;requestKeyframe()}}

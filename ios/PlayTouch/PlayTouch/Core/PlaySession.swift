@@ -44,6 +44,8 @@ final class PlaySession {
     var debugLevel = 0                        // 0 關、1 一行、2 完整（UI 層設定，記在 UserDefaults）
     private(set) var macStats: MacStats?
     private(set) var streamSize: DebugSnapshot.Size?
+    private(set) var decodedColour: String?                 // 解碼端看到的 primaries/transfer/matrix + range（來自串流的 format description）
+    var viewMetrics: () -> (view: CGSize, scale: CGFloat, content: CGRect) = { (.zero, 1, .zero) }   // 由畫面層提供（點）
     private let debugID = "ios-" + String(UUID().uuidString.prefix(6)).lowercased()
 
     private var textQueue: [TextOp] = []
@@ -201,6 +203,13 @@ final class PlaySession {
         base.render = hostSizes?.drawable.map { .init(w: $0.w, h: $0.h) }
         base.hostWindow = hostSizes?.window.map { .init(w: $0.w, h: $0.h) }
         base.targetFps = targetFPS
+        let m = viewMetrics(), sc = Double(m.scale)
+        if m.view.width > 0 {
+            base.sizes = .init(view: .init(w: m.view.width, h: m.view.height), scale: sc, viewPx: .init(w: m.view.width * sc, h: m.view.height * sc),
+                               decoded: streamSize, decodedColour: decodedColour,
+                               contentRect: .init(x: m.content.minX, y: m.content.minY, w: m.content.width, h: m.content.height),
+                               barsPx: .init(w: Double(m.content.minX) * sc, h: Double(m.content.minY) * sc))
+        }
         return debug.fill(base, drawFps: displayFPS)
     }
 
@@ -370,7 +379,8 @@ final class PlaySession {
                 let dims = CMVideoFormatDescriptionGetPresentationDimensions(fd, usePixelAspectRatio: true, useCleanAperture: true)
                 if dims.height > 0 { let a = Double(dims.width / dims.height); Task { @MainActor in self?.onAspect?(a) } }
                 let raw = CMVideoFormatDescriptionGetDimensions(fd)
-                Task { @MainActor in self?.streamSize = .init(w: Int(raw.width), h: Int(raw.height)) }
+                let colour = H264.colourDescription(fd)
+                Task { @MainActor in self?.streamSize = .init(w: Int(raw.width), h: Int(raw.height)); self?.decodedColour = colour }
             }
             let receiver = StreamReceiver(api: api, pins: pins)
             receiver.onBytes = { debug.addBytes($0) }

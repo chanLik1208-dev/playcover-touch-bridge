@@ -90,6 +90,20 @@ struct DebugSnapshot: Codable, Equatable {
     var touchMs = Touch(median: nil, p95: nil, n: 0)
     var latencyMs = Latency(median: nil, p95: nil, n: 0, errorMs: nil)
     var hostWindow: Size?
+    var sizes: ClientSizes?
+}
+
+/// 手機端的尺寸與顏色（欄位和 index.html 的 dbgSizes 相同）。view 是點，viewPx = view × scale。
+struct ClientSizes: Codable, Equatable {
+    struct Rect: Codable, Equatable { var x: Double; var y: Double; var w: Double; var h: Double }
+    struct Dim: Codable, Equatable { var w: Double; var h: Double }
+    var view: Dim
+    var scale: Double
+    var viewPx: Dim
+    var decoded: DebugSnapshot.Size?
+    var decodedColour: String?
+    var contentRect: Rect
+    var barsPx: Dim          // 每一側的 letterbox（像素）
 }
 
 /// host 的 GET /stats 裡 game 那一段（full 模式的編碼器統計）
@@ -102,6 +116,24 @@ struct MacStats: Decodable, Equatable {
     var droppedBackpressure: Int?
     var framesEncoded: Int?
     var keyframes: Int?
+    var window: PixelSize?        // Mac 視窗內容區（點）
+    var windowPx: PixelSize?      // 同上（像素）
+    var backingScale: Double?
+    var drawable: PixelSize?
+    var encoded: PixelSize?
+    var video: Video?
+    struct Video: Decodable, Equatable {
+        struct Enc: Decodable, Equatable {
+            var codec: String?, profile: String?, level: String?, chroma: String?, bitDepth: Int?
+            var primaries: String?, transfer: String?, matrix: String?, range: String?
+        }
+        var srcFormat: String?
+        var srcBitsPerChannel: Int?
+        var hdr: Bool?
+        var clampedToSDR: Bool?
+        var layerColorSpace: String?
+        var encoder: Enc?
+    }
 }
 
 struct PingReply: Decodable {
@@ -194,7 +226,22 @@ enum DebugText {
         } else {
             lines.append("Mac        " + (s.codec == "jpeg" ? "no encoder stats in minimal mode" : "waiting for stats…"))
         }
-        if let w = s.hostWindow { lines.append("Window     Mac window \(size(w))") }
+        if let m = mac, let w = m.window {
+            lines.append("Window     Mac window \(w.text) pt = \(m.windowPx?.text ?? "?") px (x\(f(m.backingScale)))  drawable \(m.drawable?.text ?? "?")  encoded \(m.encoded?.text ?? "?")")
+        } else if let w = s.hostWindow { lines.append("Window     Mac window \(size(w))") }
+        if let z = s.sizes {
+            let d: (ClientSizes.Dim) -> String = { "\(Int($0.w.rounded()))×\(Int($0.h.rounded()))" }
+            let r = z.contentRect
+            lines.append("Client     view \(d(z.view)) pt x\(f(z.scale)) = \(d(z.viewPx)) px · decoded \(size(z.decoded)) · touch rect \(d(.init(w: r.w, h: r.h))) @\(f(r.x)),\(f(r.y)) · letterbox \(f(z.barsPx.w))/\(f(z.barsPx.h)) px (x/y per side)")
+        }
+        if let v = mac?.video {
+            var c = "Colour     game \(v.srcFormat ?? "?") \(v.srcBitsPerChannel ?? 0)-bit" + (v.hdr == true ? " HDR/10-bit" : " SDR") + (v.clampedToSDR == true ? " (clamped to SDR)" : "") + " · layer \(v.layerColorSpace ?? "-")"
+            if let e = v.encoder {
+                c += " · encoder \((e.codec ?? "?").uppercased()) \(e.profile ?? "-") L\(e.level ?? "-") \(e.chroma ?? "-") \(e.bitDepth ?? 0)-bit \(e.range ?? "-") · tags \(e.primaries ?? "-")/\(e.transfer ?? "-")/\(e.matrix ?? "-")"
+            }
+            if let dc = s.sizes?.decodedColour { c += " · decoded \(dc)" }
+            lines.append(c)
+        }
         return lines.joined(separator: "\n")
     }
 }

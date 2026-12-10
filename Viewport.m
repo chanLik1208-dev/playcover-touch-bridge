@@ -81,6 +81,9 @@ NSDictionary *ptViewportInfo(void) {
     if (w) {
         CGSize c = vpContentSize(w);
         info[@"window"] = vpSize(c.width, c.height);
+        double scale = ((double (*)(id, SEL))objc_msgSend)(w, sel_registerName("backingScaleFactor"));
+        info[@"windowPx"] = vpSize(c.width * scale, c.height * scale);
+        info[@"backingScale"] = @(scale);
     }
     [info addEntriesFromDictionary:ftSizeInfo()];
     info[@"adapt"] = @(vpEnabled());

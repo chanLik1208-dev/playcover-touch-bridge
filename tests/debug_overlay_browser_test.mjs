@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 const TOKEN = 'cd'.repeat(32), PORT = 19487, DBG = 19488, FT = 19489;
 const root = join(dirname(fileURLToPath(import.meta.url)), '..'), work = mkdtempSync(join(tmpdir(), 'dbgoverlay-'));
 execFileSync('xcrun', ['clang', `-DFT_PORT=${FT}`, '-fobjc-arc', '-Wno-unused-function', '-Wno-unused-variable', '-o', join(work, 'frametap_server'), join(root, 'tests/frametap_server.m'),
-  '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'VideoToolbox', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'IOSurface']);
+  '-framework', 'Foundation', '-framework', 'CoreGraphics', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'VideoToolbox', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'IOSurface']);
 const stats = join(work, 'stats.json');
 const game = spawn(join(work, 'frametap_server'), [TOKEN, '40', stats], { stdio: 'ignore' });
 const hostProc = spawn('python3', [join(root, 'ios/tests/live_host.py'), 'full', String(PORT), String(FT), TOKEN, join(work, 'rec.json')], { stdio: 'ignore', env: { ...process.env, FT_STATS_FILE: stats } });

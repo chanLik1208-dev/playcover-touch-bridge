@@ -86,6 +86,8 @@ typedef struct { uint64_t t[FT_RING]; float v[FT_RING]; int head, n; } FTRing;
 static os_unfair_lock gStatLock = OS_UNFAIR_LOCK_INIT;
 static FTRing gEncRing, gSendRing;                   // encoder submit -> output callback (ms); capture -> handed to the sockets (ms)
 static _Atomic uint64_t gStatSkipBusy, gStatDropBackpressure, gStatEncoded, gStatKeys, gStatEncodeErrors;
+static NSDictionary *gEncInfo;        // codec / profile / level / chroma / bit depth / colour tags of the last keyframe (under gStatLock)
+static NSDictionary *gSessionColour;  // colour properties read back from the current VTCompressionSession (under gStatLock)
 typedef struct { uint64_t captureNs, submitNs; } FTFrameInfo;   // travels through VTCompressionSession as the frame refcon
 
 static void ftRingAdd(FTRing *r, uint64_t t, float v) {
@@ -231,6 +233,70 @@ static NSData *ftParameterSets(CMFormatDescriptionRef fd, int codec) {
     return out;
 }
 
+// ---- what the encoder really produced (for the debug overlay): SPS fields + the colour tags of the output format description ----
+static NSString *ftCFString(CFTypeRef v) { return v && CFGetTypeID(v) == CFStringGetTypeID() ? [(__bridge NSString *)v copy] : nil; }
+
+// H.264 SPS (NAL incl. header byte): profile_idc, level_idc, chroma_format_idc, bit depth. Returns NO if it cannot be parsed.
+typedef struct { const uint8_t *p; size_t n, pos; } FTBits;
+static unsigned ftBit(FTBits *b) { if (b->pos >= b->n * 8) return 0; unsigned v = (b->p[b->pos / 8] >> (7 - b->pos % 8)) & 1; b->pos++; return v; }
+static unsigned ftBitsN(FTBits *b, int n) { unsigned v = 0; while (n--) v = (v << 1) | ftBit(b); return v; }
+static unsigned ftUE(FTBits *b) { int z = 0; while (!ftBit(b) && z < 32 && b->pos < b->n * 8) z++; return (1u << z) - 1 + ftBitsN(b, z); }
+static BOOL ftParseH264SPS(const uint8_t *nal, size_t len, int *profile, int *level, int *chroma, int *depth) {
+    if (len < 5) return NO;
+    NSMutableData *rbsp = [NSMutableData dataWithCapacity:len];
+    int zeros = 0;
+    for (size_t i = 1; i < len; i++) {
+        if (zeros >= 2 && nal[i] == 3) { zeros = 0; continue; }
+        [rbsp appendBytes:nal + i length:1];
+        zeros = nal[i] == 0 ? zeros + 1 : 0;
+    }
+    FTBits b = {rbsp.bytes, rbsp.length, 0};
+    *profile = (int)ftBitsN(&b, 8); ftBitsN(&b, 8); *level = (int)ftBitsN(&b, 8); ftUE(&b);
+    *chroma = 1; *depth = 8;
+    switch (*profile) { case 100: case 110: case 122: case 244: case 44: case 83: case 86: case 118: case 128: case 138: case 139: case 134: case 135:
+        *chroma = (int)ftUE(&b); if (*chroma == 3) ftBit(&b); *depth = 8 + (int)ftUE(&b); break; }
+    return YES;
+}
+
+static NSString *ftH264ProfileName(int idc) {
+    switch (idc) { case 66: return @"Baseline"; case 77: return @"Main"; case 88: return @"Extended"; case 100: return @"High"; case 110: return @"High 10"; case 122: return @"High 4:2:2"; case 244: return @"High 4:4:4 Predictive"; }
+    return [NSString stringWithFormat:@"idc %d", idc];
+}
+
+static NSString *ftColourTag(CMFormatDescriptionRef fd, CFStringRef key) { return ftCFString(CMFormatDescriptionGetExtension(fd, key)) ?: @"unspecified"; }
+
+static void ftNoteEncoderOutput(CMFormatDescriptionRef fd, int codec) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    const uint8_t *ps; size_t size;
+    d[@"codec"] = codec == FTCodecHEVC ? @"hevc" : @"h264";
+    if (codec == FTCodecHEVC) {
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, 1, &ps, &size, NULL, NULL) == noErr && size > 15) {   // index 1 = SPS (VPS, SPS, PPS)
+            int idc = ps[3] & 31, level = ps[14];   // after the 2-byte NAL header: 1 byte ids, then profile_tier_level (profile_idc at +1, level_idc at +12)
+            d[@"profile"] = idc == 1 ? @"Main" : idc == 2 ? @"Main 10" : idc == 3 ? @"Main Still Picture" : [NSString stringWithFormat:@"idc %d", idc];
+            d[@"level"] = [NSString stringWithFormat:@"%g", level / 30.0];
+            d[@"chroma"] = @"4:2:0"; d[@"bitDepth"] = @(idc == 2 ? 10 : 8);   // Main / Main 10 / Still Picture are 4:2:0 by definition
+        }
+    } else if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, &ps, &size, NULL, NULL) == noErr) {
+        int profile = 0, level = 0, chroma = 1, depth = 8;
+        if (ftParseH264SPS(ps, size, &profile, &level, &chroma, &depth)) {
+            d[@"profile"] = ftH264ProfileName(profile);
+            d[@"level"] = level == 9 ? @"1b" : [NSString stringWithFormat:@"%d.%d", level / 10, level % 10];
+            d[@"chroma"] = chroma == 0 ? @"4:0:0" : chroma == 1 ? @"4:2:0" : chroma == 2 ? @"4:2:2" : @"4:4:4";
+            d[@"bitDepth"] = @(depth);
+        }
+    }
+    d[@"primaries"] = ftColourTag(fd, kCMFormatDescriptionExtension_ColorPrimaries);
+    d[@"transfer"] = ftColourTag(fd, kCMFormatDescriptionExtension_TransferFunction);
+    d[@"matrix"] = ftColourTag(fd, kCMFormatDescriptionExtension_YCbCrMatrix);
+    CFTypeRef full = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_FullRangeVideo);
+    d[@"range"] = full && CFGetTypeID(full) == CFBooleanGetTypeID() ? (CFBooleanGetValue(full) ? @"full" : @"video (limited)") : @"unspecified";
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fd);
+    d[@"w"] = @(dims.width); d[@"h"] = @(dims.height);
+    os_unfair_lock_lock(&gStatLock);
+    gEncInfo = d;
+    os_unfair_lock_unlock(&gStatLock);
+}
+
 static void ftOutput(void *refcon, void *frameRefcon, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
     int codec = (int)(intptr_t)refcon;   // the codec of the session that produced this frame
     FTFrameInfo info = {0, 0};
@@ -273,6 +339,7 @@ static void ftOutput(void *refcon, void *frameRefcon, OSStatus status, VTEncodeI
     CMTime t = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sb), 1000000, kCMTimeRoundingMethod_Default);
     uint64_t pts = t.value < 0 ? 0 : (uint64_t)t.value;
     if (key) {
+        ftNoteEncoderOutput(fd, codec);
         NSData *config = ftParameterSets(fd, codec);
         if (!config) return;
         ftBroadcast(FTConfig, pts, config, 0);
@@ -333,6 +400,18 @@ static BOOL ftEnsureSession(int w, int h) {
     }
     ftApplyRates();
     VTCompressionSessionPrepareToEncodeFrames(gSession);
+    {   // read back what the session actually holds (nil = the encoder does not report that property)
+        NSMutableDictionary *c = [NSMutableDictionary dictionary];
+        CFStringRef keys[3] = {kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix};
+        NSString *names[3] = {@"primaries", @"transfer", @"matrix"};
+        for (int i = 0; i < 3; i++) {
+            CFTypeRef v = NULL;
+            if (VTSessionCopyProperty(gSession, keys[i], NULL, &v) == noErr && v) { c[names[i]] = ftCFString(v) ?: @"unspecified"; CFRelease(v); }
+        }
+        os_unfair_lock_lock(&gStatLock);
+        gSessionColour = c;
+        os_unfair_lock_unlock(&gStatLock);
+    }
     gSessW = w; gSessH = h; gSessCodec = codec;
     atomic_store(&gForceKey, true);
     FTLOG("encoder session %dx%d %s", w, h, codec == FTCodecHEVC ? "HEVC" : "H.264");
@@ -648,6 +727,9 @@ NSDictionary *ftClockInfo(void) {
     return @{@"nowUs": @(ftNow() / 1000), @"ptsBaseUs": @(atomic_load(&gT0) / 1000)};
 }
 
+static NSDictionary *ftVideoInfo(void);
+NSDictionary *ftSizeInfo(void);
+
 // Encoder / sender statistics for the "stats" op. encoderMs = VTCompressionSession submit -> output callback,
 // captureToSendMs = capture (pts) -> packet handed to the client sockets; skippedBusy = frames not captured because the
 // encoder pipeline was full (in flight limit / buffer pool), droppedBackpressure = delta frames dropped because the sockets were backed up.
@@ -670,7 +752,46 @@ NSDictionary *ftStats(void) {
     d[@"encodeErrors"] = @(atomic_load(&gStatEncodeErrors));
     d[@"streaming"] = @(atomic_load(&gStreaming));
     d[@"viewers"] = @(atomic_load(&gClientCount));
+    d[@"video"] = ftVideoInfo();
+    [d addEntriesFromDictionary:ftSizeInfo()];
     return d;
+}
+
+static NSString *ftFormatName(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatBGRA8Unorm: return @"BGRA8Unorm"; case MTLPixelFormatBGRA8Unorm_sRGB: return @"BGRA8Unorm_sRGB";
+        case MTLPixelFormatRGBA8Unorm: return @"RGBA8Unorm"; case MTLPixelFormatRGBA8Unorm_sRGB: return @"RGBA8Unorm_sRGB";
+        case MTLPixelFormatBGR10A2Unorm: return @"BGR10A2Unorm"; case MTLPixelFormatRGB10A2Unorm: return @"RGB10A2Unorm";
+        case MTLPixelFormatRGBA16Float: return @"RGBA16Float";
+        default: return [NSString stringWithFormat:@"format %d", (int)f];
+    }
+}
+
+// The colour path as it really is: the game's layer (pixel format, colour space, EDR) and the encoder (profile, level, chroma, depth,
+// colour tags of the bitstream and of the session). Layer fields are only known while somebody watches (the main layer is tracked then).
+static NSDictionary *ftVideoInfo(void) {
+    NSMutableDictionary *v = [NSMutableDictionary dictionary];
+    os_unfair_lock_lock(&gLock);
+    CAMetalLayer *layer = gMainLayer;
+    os_unfair_lock_unlock(&gLock);
+    if (layer && atomic_load(&gStreaming)) {
+        MTLPixelFormat f = layer.pixelFormat;
+        v[@"srcFormat"] = ftFormatName(f);
+        BOOL tenBit = f == MTLPixelFormatBGR10A2Unorm || f == MTLPixelFormatRGB10A2Unorm, half = f == MTLPixelFormatRGBA16Float;
+        v[@"srcBitsPerChannel"] = @(half ? 16 : tenBit ? 10 : 8);
+        v[@"hdr"] = @(half || tenBit);   // 10-bit / float layers are what HDR and wide-colour games use
+        v[@"clampedToSDR"] = @(half || tenBit);
+        v[@"note"] = half ? @"RGBA16Float: converted as SDR, values above 1.0 are clipped" : tenBit ? @"10-bit: converted to 8-bit SDR, values clamped to 0..1" : @"8-bit SDR, copied as is";
+        CGColorSpaceRef cs = layer.colorspace;
+        CFStringRef name = cs ? CGColorSpaceCopyName(cs) : NULL;
+        v[@"layerColorSpace"] = name ? (__bridge_transfer NSString *)name : @"none (untagged)";
+        if (@available(macCatalyst 16.0, iOS 16.0, macOS 10.11, *)) v[@"edr"] = @(layer.wantsExtendedDynamicRangeContent);
+    }
+    os_unfair_lock_lock(&gStatLock);
+    if (gEncInfo) v[@"encoder"] = gEncInfo;
+    if (gSessionColour) v[@"sessionColour"] = gSessionColour;
+    os_unfair_lock_unlock(&gStatLock);
+    return v;
 }
 
 // Sizes for the status reply (read on the main thread by Viewport.m): the main layer's drawable and the encoder output.

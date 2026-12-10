@@ -14,7 +14,7 @@ mkdir -p build
 TOKEN=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 xcrun swiftc -parse-as-library -swift-version 5 -O -o build/ios_tests ios/tests/Tests.swift ios/PlayTouch/PlayTouch/Core/*.swift
 xcrun clang -DFT_PORT=19482 -fobjc-arc -Wno-unused-function -Wno-unused-variable -o build/frametap_server tests/frametap_server.m \
-  -framework Foundation -framework Metal -framework QuartzCore -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface
+  -framework Foundation -framework CoreGraphics -framework Metal -framework QuartzCore -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface
 status=0
 ./build/ios_tests dump-configs build/ios_configs.json || status=1
 if command -v node >/dev/null; then

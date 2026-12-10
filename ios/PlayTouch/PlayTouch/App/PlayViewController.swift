@@ -50,6 +50,10 @@ final class PlayViewController: UIViewController {
         surface.session = session
         surface.contentRect = { [weak self] in self?.video.contentRect ?? .zero }
         view.addSubview(surface)
+        session.viewMetrics = { [weak self] in
+            guard let self else { return (.zero, 1, .zero) }
+            return (self.video.bounds.size, self.view.window?.screen.scale ?? UIScreen.main.scale, self.video.contentRect)
+        }
         buildDebugOverlay()
         buildOverlay()
         buildKeyboard()

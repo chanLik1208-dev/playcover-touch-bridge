@@ -156,6 +156,12 @@ static NSDictionary *handleOffMain(NSDictionary *req) {
     NSMutableDictionary *reply = [@{@"ok": @YES} mutableCopy];
 #ifdef PLAYTOUCH_FULL
     [reply addEntriesFromDictionary:[req[@"op"] isEqual:@"stats"] ? ftStats() : ftClockInfo()];
+    if ([req[@"op"] isEqual:@"stats"]) {   // window size / scale need the main thread; skipped if it is busy
+        __block NSDictionary *win = nil;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{ win = ptViewportInfo(); dispatch_semaphore_signal(done); });
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) == 0) [reply addEntriesFromDictionary:win];
+    }
 #else
     reply[@"nowUs"] = @(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000);
     reply[@"ptsBaseUs"] = @0;

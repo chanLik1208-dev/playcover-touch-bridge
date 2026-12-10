@@ -207,7 +207,7 @@ def build_dylib():
     dylib = BUILD / DYLIB_NAME
     newest = max((ROOT / name).stat().st_mtime for name in sources)
     if not dylib.exists() or dylib.stat().st_mtime < newest:
-        frameworks = ['UIKit', 'Foundation'] + (['Metal', 'QuartzCore', 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'IOSurface'] if FULL else [])
+        frameworks = ['UIKit', 'Foundation'] + (['CoreGraphics', 'Metal', 'QuartzCore', 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'IOSurface'] if FULL else [])
         command = ['xcrun', 'clang', '-dynamiclib', '-fobjc-arc', '-target', 'arm64-apple-ios15.0-macabi', '-isysroot', sdk,
                    '-iframework', sdk + '/System/iOSSupport/System/Library/Frameworks']
         if FULL:

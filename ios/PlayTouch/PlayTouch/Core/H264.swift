@@ -80,6 +80,22 @@ enum H264 {
         return [vps, sps, pps]
     }
 
+    /// 編碼端固定標 BT.709 video range；HEVC 這裡明確寫進格式描述，顯示層就和 WebCodecs（index.html 的 colorSpace）一樣解讀。
+    /// （H.264 的格式描述由 SPS 的 VUI 決定，VUI 由編碼端寫入同樣的 BT.709。）
+    static let bt709Extensions: CFDictionary = [
+        kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+        kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+        kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+        kCMFormatDescriptionExtension_FullRangeVideo: false,
+    ] as CFDictionary
+
+    /// 格式描述上的顏色標記（顯示層就是依這些解讀顏色）；沒標就寫 untagged，不猜。
+    static func colourDescription(_ fd: CMVideoFormatDescription) -> String {
+        func tag(_ k: CFString) -> String { (CMFormatDescriptionGetExtension(fd, extensionKey: k) as? String) ?? "untagged" }
+        let full = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo) as? Bool
+        return "\(tag(kCMFormatDescriptionExtension_ColorPrimaries))/\(tag(kCMFormatDescriptionExtension_TransferFunction))/\(tag(kCMFormatDescriptionExtension_YCbCrMatrix)) " + (full == nil ? "range untagged" : full! ? "full" : "limited")
+    }
+
     static func formatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
         formatDescription(codec: .h264, parameterSets: [sps, pps])
     }
@@ -100,7 +116,7 @@ enum H264 {
                 return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                     allocator: kCFAllocatorDefault, parameterSetCount: pointers.count,
                     parameterSetPointers: pointers, parameterSetSizes: sizes,
-                    nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &desc)
+                    nalUnitHeaderLength: 4, extensions: bt709Extensions, formatDescriptionOut: &desc)
             }
             return arrays[index].withUnsafeBufferPointer { b in build(index + 1, pointers + [b.baseAddress!]) }
         }
