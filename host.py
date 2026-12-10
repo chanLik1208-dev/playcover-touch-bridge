@@ -570,7 +570,9 @@ def main():
         running = subprocess.run(['pgrep', '-x', APP.name], capture_output=True, text=True)
         if running.returncode == 0:
             raise SystemExit(f'先把 {APP.name} 關掉再執行 Start.command，遊戲必須由 bridge 帶著觸控模組啟動。')
-        TOKEN = secrets.token_hex(32)
+        # 保留同一個 token，手機不用每次重新綁定；PLAYTOUCH_NEW_TOKEN=1 可換新（舊的配對立即失效）
+        if not TOKEN or os.environ.get('PLAYTOUCH_NEW_TOKEN') == '1':
+            TOKEN = secrets.token_hex(32)
         session.write_text(json.dumps({'token': TOKEN}))
         session.chmod(0o600)
         env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN, 'PLAYTOUCH_HEADLESS': '1' if HEADLESS else '0'}
