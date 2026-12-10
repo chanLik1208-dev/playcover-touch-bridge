@@ -196,6 +196,21 @@ int main(int argc, char **argv) {
         const char *st = "{\"fps\":30,\"bitrate\":1000000,\"maxWidth\":320}\n"; send(fd, st, strlen(st), 0);
         readPackets(fd, 2.0);
 
+        // statistics for the debug overlay: steady state of the 30 fps / 320 px phase just read
+        {
+            NSDictionary *st = ftStats();
+            NSDictionary *enc = st[@"encoderMs"], *snd = st[@"captureToSendMs"];
+            printf("stats: encoder avg %.2f p95 %.2f max %.2f ms (n=%d) | capture->send avg %.2f p95 %.2f max %.2f ms (n=%d) | encoder %.1f fps | encoded %lld, keyframes %lld, busy skips %lld, backpressure drops %lld, errors %lld\n",
+                   [enc[@"avg"] doubleValue], [enc[@"p95"] doubleValue], [enc[@"max"] doubleValue], [enc[@"n"] intValue], [snd[@"avg"] doubleValue], [snd[@"p95"] doubleValue], [snd[@"max"] doubleValue], [snd[@"n"] intValue],
+                   [st[@"encoderFps"] doubleValue], [st[@"framesEncoded"] longLongValue], [st[@"keyframes"] longLongValue], [st[@"skippedBusy"] longLongValue], [st[@"droppedBackpressure"] longLongValue], [st[@"encodeErrors"] longLongValue]);
+            CHECK([enc[@"n"] intValue] > 20 && [enc[@"avg"] doubleValue] > 0 && [enc[@"avg"] doubleValue] < 50 && [enc[@"p95"] doubleValue] < 100, "stats: encoder time (submit -> output) measured: avg %.2f ms, p95 %.2f ms", [enc[@"avg"] doubleValue], [enc[@"p95"] doubleValue]);
+            CHECK([snd[@"n"] intValue] > 20 && [snd[@"avg"] doubleValue] >= [enc[@"avg"] doubleValue] * 0.5 && [snd[@"avg"] doubleValue] < 100, "stats: capture -> sockets measured: avg %.2f ms", [snd[@"avg"] doubleValue]);
+            CHECK([st[@"encoderFps"] doubleValue] > 20 && [st[@"encoderFps"] doubleValue] < 40, "stats: encoder fps %.1f follows the 30 fps setting", [st[@"encoderFps"] doubleValue]);
+            CHECK([st[@"framesEncoded"] longLongValue] > 100 && [st[@"keyframes"] longLongValue] >= 2 && [st[@"viewers"] intValue] == 1 && [st[@"streaming"] boolValue], "stats: counters (encoded %lld, keyframes %lld, viewers %d)", [st[@"framesEncoded"] longLongValue], [st[@"keyframes"] longLongValue], [st[@"viewers"] intValue]);
+            uint64_t base = [st[@"ptsBaseUs"] unsignedLongLongValue], nowUs = [st[@"nowUs"] unsignedLongLongValue], lastPts = gPtses.count ? [gPtses.lastObject unsignedLongLongValue] : 0;
+            CHECK(base > 0 && nowUs > base && nowUs - base < 60000000ull && base + lastPts <= nowUs + 1000, "stats: pts and nowUs share one clock (ptsBase %llu us, last pts %llu us, now %llu us, now - (ptsBase + pts) = %lld us)", base, lastPts, nowUs, (long long)nowUs - (long long)(base + lastPts));
+        }
+
         // pause: no more packets, framebufferOnly restored
         if (doSwitch) {
             NSUInteger mark = gTypes.count;

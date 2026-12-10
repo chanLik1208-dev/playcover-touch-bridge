@@ -31,6 +31,14 @@ field = {'active': True, 'text': 'hi'}
 
 
 def fake_native(req):
+    if req.get('op') in ('ping', 'stats'):   # not recorded: they run on timers and can land after the final reset
+        game = {}
+        try:   # the real FrameTap's ftStats() written by tests/frametap_server.m: same clock (CLOCK_UPTIME_RAW) as the packet pts
+            game = json.loads(Path(os.environ['FT_STATS_FILE']).read_text())
+        except (KeyError, OSError, ValueError):
+            pass
+        game = {**game, 'nowUs': time.clock_gettime_ns(time.CLOCK_UPTIME_RAW) // 1000}
+        return {'ok': True, **(game if req['op'] == 'stats' else {'nowUs': game['nowUs'], 'ptsBaseUs': game.get('ptsBaseUs', 0)})}
     requests.append({'op': req.get('op'), 'events': req.get('events'), **({'text': {k: req[k] for k in ('insert', 'backspace', 'submit')}} if req.get('op') == 'text' else {}),
                      **({'viewport': {'w': req['w'], 'h': req['h']}} if req.get('op') == 'viewport' else {})})
     if req.get('op') == 'viewport':

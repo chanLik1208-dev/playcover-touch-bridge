@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <math.h>
+#include <time.h>
 
 // Loaded only for this launch. The installed game and PlayTools stay unchanged.
 static NSMutableDictionary *contacts;
@@ -18,6 +19,8 @@ static NSTimeInterval lastInput;
 static NSUInteger delivered, maxDelivered;
 extern NSDictionary *ptViewportApply(NSDictionary *req);   // Viewport.m: {"op":"viewport","w":px,"h":px}
 extern NSDictionary *ptViewportInfo(void);                 // Viewport.m: window / drawable / encoder sizes for status replies
+extern NSDictionary *ftClockInfo(void);                    // FrameTap.m: {nowUs, ptsBaseUs}
+extern NSDictionary *ftStats(void);                        // FrameTap.m: encoder / sender statistics + clock
 static void (*originalSendEvent)(id, SEL, UIEvent *);
 
 static void observeEvent(id self, SEL cmd, UIEvent *event) {
@@ -145,6 +148,21 @@ static void releaseAll(void) {
     [contacts removeAllObjects];
 }
 
+// "ping" and "stats" are answered on the socket thread, without the main queue, so a busy main thread (a game frame) does not
+// pollute the round-trip time the debug overlay measures. nowUs is the game's CLOCK_UPTIME_RAW in microseconds: the same clock FrameTap
+// uses for packet pts (capture time = ptsBaseUs + pts), so clients can estimate end-to-end video latency after an NTP-style offset exchange.
+static NSDictionary *handleOffMain(NSDictionary *req) {
+    if (![req[@"token"] isEqual:secret]) return @{@"error": @"unauthorized"};
+    NSMutableDictionary *reply = [@{@"ok": @YES} mutableCopy];
+#ifdef PLAYTOUCH_FULL
+    [reply addEntriesFromDictionary:[req[@"op"] isEqual:@"stats"] ? ftStats() : ftClockInfo()];
+#else
+    reply[@"nowUs"] = @(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000);
+    reply[@"ptsBaseUs"] = @0;
+#endif
+    return reply;
+}
+
 static NSDictionary *handle(NSDictionary *req) {
     if (![req isKindOfClass:NSDictionary.class] || ![req[@"token"] isEqual:secret]) return @{@"error": @"unauthorized"};
     if ([req[@"op"] isEqual:@"viewport"]) {   // needs neither the touch API nor a game window
@@ -265,7 +283,8 @@ __attribute__((constructor)) static void startBridge(void) {
                     NSData *data = [NSData dataWithBytes:buf length:used];
                     id req = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
                     __block NSDictionary *reply;
-                    dispatch_sync(dispatch_get_main_queue(), ^{ reply = handle(req); });
+                    if ([req isKindOfClass:NSDictionary.class] && ([req[@"op"] isEqual:@"ping"] || [req[@"op"] isEqual:@"stats"])) reply = handleOffMain(req);
+                    else dispatch_sync(dispatch_get_main_queue(), ^{ reply = handle(req); });
                     if (![NSJSONSerialization isValidJSONObject:reply]) reply = @{@"error": @"Reply could not be encoded"};
                     NSData *out = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil];
                     const char *bytes = out.bytes; size_t sent = 0;

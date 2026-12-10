@@ -37,6 +37,14 @@ final class PlaySession {
     private(set) var viewport: ViewportSize?            // 這支手機的畫面像素（UI 層回報）
     private var viewportSent: ViewportSize?             // host 已經收到的那一個
     private var viewportTask: Task<Void, Never>?
+    private var viewportSending = false                 // 一次只送一個（輪詢和 debounce 計時器都會呼叫 pushViewport）
+
+    // 除錯資訊（延遲、位元率、協定）：計數器隨時在收集（很輕），ping / Mac 統計 / 上傳只在 debugLevel > 0 時做
+    let debug = DebugCounters()
+    var debugLevel = 0                        // 0 關、1 一行、2 完整（UI 層設定，記在 UserDefaults）
+    private(set) var macStats: MacStats?
+    private(set) var streamSize: DebugSnapshot.Size?
+    private let debugID = "ios-" + String(UUID().uuidString.prefix(6)).lowercased()
 
     private var textQueue: [TextOp] = []
     private var textSending = false
@@ -70,6 +78,7 @@ final class PlaySession {
         tasks = []
         viewportTask?.cancel()
         viewportSent = nil   // 重新連線後再送一次
+        debug.reset()
         clearLocal()
         connected = false
         textQueue.removeAll()
@@ -127,6 +136,7 @@ final class PlaySession {
         }
         tasks.append(Task { [weak self] in await self?.pollLoop() })
         tasks.append(Task { [weak self] in await self?.statsLoop() })
+        tasks.append(Task { [weak self] in await self?.debugLoop() })
         switch mode {
         case .full: tasks.append(Task { [weak self] in await self?.streamLoop() })
         case .minimal: tasks.append(Task { [weak self] in await self?.frameLoop() })
@@ -165,6 +175,35 @@ final class PlaySession {
         }
     }
 
+    // MARK: 除錯資訊
+    /// 每 500 ms 一次 ping（RTT + 時鐘同步）；完整模式每秒抓 Mac 端統計；每 2 秒把快照交給 host（GET /stats 看得到）。
+    private func debugLoop() async {
+        var tick = 0
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard debugLevel > 0, connected else { continue }
+            tick += 1
+            let t0 = nowMicros()
+            if let r = try? await api.ping() {
+                debug.addPing(ClockSample(t0: t0, t1: nowMicros(), server: r.nowUs), ptsBaseUs: r.ptsBaseUs ?? 0)
+            }
+            if debugLevel >= 2, mode == .full, tick % 2 == 0 { macStats = try? await api.macStats() }
+            if tick % 4 == 0 { await api.postStats(id: debugID, debugSnapshot()) }
+        }
+    }
+
+    func debugSnapshot() -> DebugSnapshot {
+        var base = DebugSnapshot()
+        let proto = link.scheme.uppercased()
+        base.transport = mode == .full ? "\(proto) chunked /stream" : "\(proto) JPEG long-poll"
+        base.codec = mode == .full ? (settings?.codec ?? "h264") : "jpeg"
+        base.stream = streamSize
+        base.render = hostSizes?.drawable.map { .init(w: $0.w, h: $0.h) }
+        base.hostWindow = hostSizes?.window.map { .init(w: $0.w, h: $0.h) }
+        base.targetFps = targetFPS
+        return debug.fill(base, drawFps: displayFPS)
+    }
+
     func summary() -> String {
         var text = "\(displayFPS)/\(targetFPS) fps · \(streamWidth) px"
         if let w = hostSizes?.window {   // full 模式：Mac 視窗 → 串流尺寸，方便看自適應有沒有生效
@@ -188,7 +227,9 @@ final class PlaySession {
 
     /// 還沒連上就先不送（連上之後 pollLoop 會補送）；網路失敗下一輪再試，host 明確拒絕（4xx）就不重試。
     private func pushViewport() async {
-        guard connected, let v = viewport, v != viewportSent else { return }
+        guard connected, !viewportSending, let v = viewport, v != viewportSent else { return }
+        viewportSending = true
+        defer { viewportSending = false }
         do {
             try await api.viewport(v)
             viewportSent = v
@@ -267,7 +308,9 @@ final class PlaySession {
             do {
                 while !self.queue.isEmpty {
                     let batch = self.queue.take()
+                    let t0 = nowMicros()
                     try await self.api.input("touch", events: batch)
+                    self.debug.addTouchRTT(ms: (nowMicros() - t0) / 1000)
                 }
                 self.connected = true
                 self.setStatus(String(format: NSLocalizedString("%d fingers · LAN", comment: ""), self.active.count))
@@ -316,17 +359,22 @@ final class PlaySession {
             let assembler = VideoAssembler()
             let counter = self.counter
             assembler.isReady = { [weak self] in self?.isDisplayReady?() ?? true }
+            let debug = self.debug
             assembler.onSample = { [weak self] sb in
                 self?.onSample?(sb)
                 counter.add()
+                debug.addDisplay(ptsUs: Double(CMSampleBufferGetPresentationTimeStamp(sb).convertScale(1_000_000, method: .default).value))   // 顯示時間 = 送進顯示層的時候
             }
-            assembler.onNeedKeyframe = { [weak self] in Task { @MainActor in self?.requestKeyframe() } }
+            assembler.onNeedKeyframe = { [weak self] in debug.addLate(); Task { @MainActor in self?.requestKeyframe() } }
             assembler.onFormat = { [weak self] fd in
                 let dims = CMVideoFormatDescriptionGetPresentationDimensions(fd, usePixelAspectRatio: true, useCleanAperture: true)
                 if dims.height > 0 { let a = Double(dims.width / dims.height); Task { @MainActor in self?.onAspect?(a) } }
+                let raw = CMVideoFormatDescriptionGetDimensions(fd)
+                Task { @MainActor in self?.streamSize = .init(w: Int(raw.width), h: Int(raw.height)) }
             }
             let receiver = StreamReceiver(api: api, pins: pins)
-            receiver.onPacket = { assembler.handle($0) }
+            receiver.onBytes = { debug.addBytes($0) }
+            receiver.onPacket = { debug.addPacket(key: $0.kind == .key); assembler.handle($0) }
             onFlushVideo?()
             do {
                 try await receiver.run()
@@ -359,6 +407,8 @@ final class PlaySession {
                 let image = await Task.detached(priority: .userInitiated) { Self.decode(data) }.value
                 guard let image else { throw APIError.http(0, NSLocalizedString("Image not available yet", comment: "")) }
                 number = n
+                debug.addBytes(data.count); debug.addPacket(key: false)
+                streamSize = .init(w: image.width, h: image.height)
                 if image.height > 0 { onAspect?(Double(image.width) / Double(image.height)) }
                 onImage?(image)
                 counter.add()

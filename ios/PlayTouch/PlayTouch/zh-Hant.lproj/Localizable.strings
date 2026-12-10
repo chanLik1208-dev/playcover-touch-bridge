@@ -28,6 +28,10 @@
 "Release touches" = "放開所有觸控";
 "Mac %@ · stream %@" = "Mac 視窗 %@ · 串流 %@";
 "Reconnect" = "重新連線";
+"Debug info: %@" = "除錯資訊：%@";
+"off" = "關";
+"one line" = "一行";
+"full" = "完整";
 "Disconnect" = "中斷連線";
 "Hide" = "隱藏";
 "Video codec" = "影像編碼";

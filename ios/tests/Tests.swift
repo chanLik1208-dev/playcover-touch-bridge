@@ -141,8 +141,54 @@ func unitTests() {
     check(p.x == 0.25 && p.y == 0.75, "touch maps through the content rect")
     check(ContentRect.normalize(CGPoint(x: -50, y: 5000), in: r) == (0, 1), "positions clamp to 0..1")
     viewportTests()
+    statsTests()
     textTests()
     daemonTests()
+}
+
+// 除錯資訊的數學：ios/tests/stats_vectors.json 和 index.html 的 STATS 區塊共用（node 端見 stats_check.mjs）
+func statsTests() {
+    struct V: Decodable {
+        struct Med: Decodable { var `in`: [Double]; var out: Double? }
+        struct Roll: Decodable { var capacity: Int; var adds: [Double]; var values: [Double]; var median: Double?; var p95: Double?; var last: Double? }
+        struct Clock: Decodable { var name: String; var samples: [ClockSample]; var offset: Double?; var rtt: Double?; var rttMedian: Double? }
+        struct Lat: Decodable { var displayUs: Double; var offset: Double; var ptsBaseUs: Double; var pts: Double; var expectUs: Double }
+        var median: [Med]; var p95: [Med]; var rolling: [Roll]; var clock: [Clock]; var latency: [Lat]
+    }
+    guard let data = FileManager.default.contents(atPath: "ios/tests/stats_vectors.json"), let v = try? JSONDecoder().decode(V.self, from: data) else {
+        check(false, "stats vectors load (run from the project root)"); return
+    }
+    check(v.median.allSatisfy { StatMath.median($0.in) == $0.out }, "stats: median over \(v.median.count) vectors (odd, even, empty, outlier)")
+    check(v.p95.allSatisfy { StatMath.p95($0.in) == $0.out }, "stats: p95 (nearest rank) over \(v.p95.count) vectors")
+    for r in v.rolling {
+        var s = RollingStats(capacity: r.capacity)
+        r.adds.forEach { s.add($0) }
+        check(s.values == r.values && s.median == r.median && s.p95 == r.p95 && s.last == r.last, "stats: rolling window of \(r.capacity) after \(r.adds.count) adds keeps \(r.values)")
+    }
+    for c in v.clock {
+        var sync = ClockSync()
+        c.samples.forEach { sync.add($0) }
+        check(sync.offset == c.offset && sync.rtt == c.rtt && sync.rttMedian == c.rttMedian, "stats: clock sync: \(c.name) (offset \(sync.offset.map { "\($0)" } ?? "nil"), best rtt \(sync.rtt.map { "\($0)" } ?? "nil"))")
+    }
+    check(v.latency.allSatisfy { latencyMicros(display: $0.displayUs, offset: $0.offset, ptsBase: $0.ptsBaseUs, pts: $0.pts) == $0.expectUs }, "stats: latency = display + offset - (ptsBase + pts)")
+
+    // 計數器：位元率 / fps 看最近 2 秒，延遲要等時鐘同步後才有
+    let c = DebugCounters()
+    let t = 100_000_000.0
+    for i in 0..<120 { c.addPacket(key: i % 60 == 0, at: t + Double(i) * 16_667); c.addBytes(5_000, at: t + Double(i) * 16_667) }
+    var snap = c.fill(DebugSnapshot(), drawFps: 58, at: t + 1_990_000)
+    check(snap.keyframes == 2 && abs(snap.rxFps - 60) < 1 && snap.kbps == 2400 && snap.drawFps == 58, "counters: 120 packets of 5000 bytes in 2 s -> \(snap.rxFps) fps, \(snap.kbps) kbps, \(snap.keyframes) keyframes")
+    c.addDisplay(ptsUs: 5_000, at: t)
+    check(c.fill(DebugSnapshot(), drawFps: 0, at: t).latencyMs.n == 0, "counters: no latency sample before the clock is synchronised")
+    c.addPing(ClockSample(t0: t, t1: t + 4_000, server: t + 2_000 + 7_000_000), ptsBaseUs: t + 7_000_000)   // game clock = phone clock + 7 s, RTT 4 ms
+    c.addDisplay(ptsUs: 10_000, at: t + 52_000)   // captured at ptsBase + 10 ms (game) = 7 s + t + 10 ms; shown at t + 52 ms (+7 s) -> 42 ms
+    c.addDisplay(ptsUs: 10_000, at: t + 1_000)     // before it was captured: rejected
+    c.addTouchRTT(ms: 8); c.addTouchRTT(ms: 12)
+    snap = c.fill(DebugSnapshot(), drawFps: 0, at: t + 100_000)
+    check(snap.latencyMs.n == 1 && snap.latencyMs.median == 42 && snap.latencyMs.errorMs == 2 && snap.rttMs.median == 4 && snap.touchMs.median == 10, "counters: latency 42 ms (±2 ms from RTT 4 ms), touch RTT median 10 ms")
+    var text = DebugSnapshot(); text.codec = "h264"; text.transport = "HTTPS chunked /stream"; text.targetFps = 60
+    let line = DebugText.render(snap, mac: nil, mode: 1), full = DebugText.render(text, mac: MacStats(encoderMs: .init(avg: 3.1, p95: 5.2, max: 7, n: 90), captureToSendMs: .init(avg: 4.8, p95: 7, max: 9, n: 90), encoderFps: 60, skippedBusy: 3, droppedBackpressure: 0, framesEncoded: 100, keyframes: 2), mode: 2)
+    check(!line.contains("\n") && line.contains("e2e ~42ms") && full.contains("ESTIMATE ±") && full.contains("encode avg 3.1 / p95 5.2 ms") && full.contains("busy skips 3"), "debug text: one line has e2e, the full view says ESTIMATE and shows the Mac encoder numbers")
 }
 
 // 自適應畫面：ios/tests/viewport_vectors.json 是和 index.html `viewportPx` 共用的測試向量（node 端見 viewport_check.mjs）
@@ -410,6 +456,7 @@ func liveFull(_ urlText: String) async {
     session.onStatus = { box.status = $0 }
     session.onKeyboard = { k in box.lock.lock(); box.keyboard = k; if box.keyboardSeen.last != k { box.keyboardSeen.append(k) }; box.lock.unlock() }
     session.setViewport(Viewport.pixels(size: CGSize(width: 874, height: 402), scale: 3))   // set before connecting: sent once connected
+    session.debugLevel = 2   // ping / Mac stats / upload loops run
     session.start()
     try? await Task.sleep(nanoseconds: 3_000_000_000)
     check(box.mode == "full" && box.fatal == nil, "PlaySession detects full mode (status: \(box.status))")
@@ -419,6 +466,15 @@ func liveFull(_ urlText: String) async {
     let h264frames = decoder.snapshot
     let c1 = sawColours(h264frames)
     check(c1.r && c1.g && c1.b, "live H.264 frames decode to red/green/blue (\(h264frames.count) frames)")
+
+    // 除錯資訊：真的 FrameTap（frametap_server）+ 真的 host.py；手機、host、遊戲在同一台機器，共用同一條單調時鐘，所以延遲估計應該是真值
+    let d = session.debugSnapshot()
+    print("      debug snapshot: \(d.transport) \(d.codec) \(d.stream.map { "\($0.w)x\($0.h)" } ?? "?") rx \(d.rxFps) fps \(d.kbps) kbps keys \(d.keyframes) late \(d.late) rtt \(d.rttMs.median ?? -1) ms (best \(d.rttMs.best ?? -1)) touch n=\(d.touchMs.n) latency median \(d.latencyMs.median ?? -1) p95 \(d.latencyMs.p95 ?? -1) ms ±\(d.latencyMs.errorMs ?? -1) (n=\(d.latencyMs.n))")
+    check(d.transport == "HTTPS chunked /stream" && d.codec == "h264" && d.stream?.w == 960, "debug: transport, codec and stream size (\(d.transport), \(d.codec), \(d.stream.map { "\($0.w)x\($0.h)" } ?? "?"))")
+    check(d.rxFps > 20 && d.kbps > 0 && d.keyframes >= 1, "debug: received fps \(d.rxFps), \(d.kbps) kbps, \(d.keyframes) keyframes")
+    check(d.rttMs.n >= 3 && (d.rttMs.median ?? 999) < 100, "debug: network RTT from /ping, median \(d.rttMs.median ?? -1) ms over \(d.rttMs.n) pings")
+    check(d.latencyMs.n > 20 && (d.latencyMs.median ?? -1) >= 0 && (d.latencyMs.median ?? 999) < 500, "debug: capture->display latency estimate median \(d.latencyMs.median ?? -1) ms, p95 \(d.latencyMs.p95 ?? -1) ms (n=\(d.latencyMs.n))")
+    check((session.macStats?.encoderMs?.n ?? 0) > 0 && (session.macStats?.encoderMs?.avg ?? 999) < 100, "debug: Mac encoder stats via /stats: encode avg \(session.macStats?.encoderMs?.avg ?? -1) ms, p95 \(session.macStats?.encoderMs?.p95 ?? -1), capture->send avg \(session.macStats?.captureToSendMs?.avg ?? -1) ms, \(session.macStats?.encoderFps ?? -1) fps")
 
     // 觸控：三指，down / move(合併) / up，之後檢查 host 收到的順序
     session.touch(.init(id: 0, phase: "down", x: 0.1, y: 0.2)); session.touch(.init(id: 3, phase: "down", x: 0.9, y: 0.8))

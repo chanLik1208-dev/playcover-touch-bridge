@@ -21,6 +21,10 @@ final class PlayViewController: UIViewController {
     private var observers: [NSObjectProtocol] = []
     private var exited = false
     private var settingCodec = false
+    private let debugOverlay = DebugOverlay()
+    private let debugButton = UIButton(type: .system)
+    private var debugTimer: Timer?
+    private static let debugKey = "playtouch.debug"
 
     init(link: Link, pins: PinStore, daemon: DaemonAPI? = nil) {
         self.daemon = daemon
@@ -46,6 +50,7 @@ final class PlayViewController: UIViewController {
         surface.session = session
         surface.contentRect = { [weak self] in self?.video.contentRect ?? .zero }
         view.addSubview(surface)
+        buildDebugOverlay()
         buildOverlay()
         buildKeyboard()
         wireSession()
@@ -83,12 +88,14 @@ final class PlayViewController: UIViewController {
 
     private func wireSession() {
         let renderer = video.displayLayer.sampleBufferRenderer
+        let debug = session.debug
         session.onSample = { sb in
             if renderer.status == .failed { renderer.flush() }
             renderer.enqueue(sb)
+            if renderer.status == .failed { debug.addDecoderError() }
         }
         session.isDisplayReady = {
-            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush(); return false }
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { debug.addDecoderError(); renderer.flush(); return false }
             return renderer.isReadyForMoreMediaData
         }
         session.onFlushVideo = { renderer.flush() }
@@ -156,6 +163,7 @@ final class PlayViewController: UIViewController {
             statusLabel,
             button(NSLocalizedString("Release touches", comment: "")) { [weak self] in Task { await self?.session.releaseAll() } },
             button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
+            debugButton,
             codecCaption, codecControl,
         ]
         if daemon != nil {   // 從遊戲庫進來：回遊戲庫（遊戲繼續跑）或結束遊戲
@@ -182,6 +190,46 @@ final class PlayViewController: UIViewController {
             stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 12),
             stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12),
         ])
+    }
+
+    // MARK: 除錯資訊（右上角；面板裡的按鈕在 關 / 一行 / 完整 之間切換，記在 UserDefaults）
+    private func buildDebugOverlay() {
+        debugOverlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(debugOverlay)
+        NSLayoutConstraint.activate([
+            debugOverlay.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
+            debugOverlay.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            debugOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 120),
+        ])
+        var cfg = UIButton.Configuration.tinted()
+        cfg.buttonSize = .small
+        cfg.baseForegroundColor = .white
+        cfg.baseBackgroundColor = .white
+        debugButton.configuration = cfg
+        debugButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setDebugLevel((self.session.debugLevel + 1) % 3)
+        }, for: .touchUpInside)
+        setDebugLevel(min(2, max(0, UserDefaults.standard.integer(forKey: Self.debugKey))))
+    }
+
+    private func setDebugLevel(_ level: Int) {
+        session.debugLevel = level
+        UserDefaults.standard.set(level, forKey: Self.debugKey)
+        let names = [NSLocalizedString("off", comment: ""), NSLocalizedString("one line", comment: ""), NSLocalizedString("full", comment: "")]
+        debugButton.configuration?.title = String(format: NSLocalizedString("Debug info: %@", comment: ""), names[level])
+        debugOverlay.isHidden = level == 0
+        debugTimer?.invalidate()
+        debugTimer = nil
+        guard level > 0 else { return }
+        refreshDebug()
+        debugTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refreshDebug() } }
+    }
+
+    private func refreshDebug() {
+        let level = session.debugLevel
+        guard level > 0 else { return }
+        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level)
     }
 
     private func togglePanel() {

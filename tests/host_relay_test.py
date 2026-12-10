@@ -59,6 +59,10 @@ def fake_native_bridge():
             req = json.loads(conn.makefile('rb').readline())
             native_requests.append(req)
             reply = {'ok': True, 'windowReady': 1, 'width': 1280, 'height': 720, 'active': [], 'keyboard': FAKE_KEYBOARD}
+            if req.get('op') == 'ping':
+                reply = {'ok': True, 'nowUs': 123456789, 'ptsBaseUs': 120000000}
+            if req.get('op') == 'stats':
+                reply = {'ok': True, 'nowUs': 123456789, 'ptsBaseUs': 120000000, 'encoderMs': {'avg': 2.5, 'p95': 3.4, 'max': 9, 'n': 100}, 'captureToSendMs': {'avg': 3.4, 'p95': 4.5, 'max': 20, 'n': 100}, 'encoderFps': 60.0}
             if req.get('op') == 'viewport':
                 reply = {'ok': True, 'viewport': {'w': req['w'], 'h': req['h'], 'applied': True}}
                 if req.get('w') == 1234:   # stands in for the minimal build's answer
@@ -194,5 +198,42 @@ assert status == 403, status
 status, data = post('/input', {'op': 'viewport', 'w': 2622, 'h': 1206}, headers={'Origin': 'https://evil.example'})
 assert status == 403, status
 print('PASS: viewport op passthrough (validation 200..8192 / aspect 1:3..3:1, only w/h forwarded, game error ignored, auth/origin)')
+
+
+# --- debug overlay endpoints: GET /ping (game clock), GET /stats (host + game + clients), POST /stats (client report) ---
+for path in ('/ping', '/stats'):
+    c, r = get(path, None)
+    assert r.status == 403, (path, r.status)
+    c, r = get(path, 'b' * 64)
+    assert r.status == 403, (path, r.status)
+c, r = get('/ping')
+ping = json.loads(r.read())
+assert r.status == 200 and ping == {'ok': True, 'nowUs': 123456789, 'ptsBaseUs': 120000000}, (r.status, ping)
+assert {'op': 'ping', 'token': TOKEN} in native_requests, native_requests[-3:]
+c, r = get('/stats')
+stats = json.loads(r.read())
+assert r.status == 200 and stats['inject'] == 'full' and stats['game']['encoderMs']['avg'] == 2.5 and stats['clients'] == {}, stats
+assert {'viewers', 'relayFps', 'relayKbps', 'packets', 'keyframes'} <= set(stats['host']), stats['host']
+report = {'transport': 'HTTPS chunked /stream', 'latencyMs': {'median': 41.0, 'p95': 58.2, 'n': 100, 'errorMs': 2.1}, 'touchMs': {'median': 8, 'p95': 14, 'n': 50}}
+status, data = post('/stats', {'id': 'ios-ab12cd', 'stats': report})
+assert status == 200 and data == {'ok': True}, (status, data)
+c, r = get('/stats')
+stats = json.loads(r.read())
+assert stats['clients']['ios-ab12cd']['latencyMs'] == report['latencyMs'] and stats['clients']['ios-ab12cd']['ageMs'] < 2000, stats['clients']
+for bad in ({'id': '', 'stats': {}}, {'id': 'x' * 33, 'stats': {}}, {'id': 'a b', 'stats': {}}, {'id': '../x', 'stats': {}}, {'id': 'ok', 'stats': 5}, {'id': 'ok'}, {'stats': {}}, [1, 2]):
+    status, data = post('/stats', bad)
+    assert status == 400, (bad, status, data)
+for token in ('b' * 64, None):
+    status, data = post('/stats', {'id': 'evil', 'stats': {}}, token=token)
+    assert status == 403, (token, status)
+status, data = post('/stats', {'id': 'evil', 'stats': {}}, headers={'Origin': 'https://evil.example'})
+assert status == 403, status
+for i in range(12):
+    post('/stats', {'id': f'c{i}', 'stats': {'i': i}})
+c, r = get('/stats')
+clients = json.loads(r.read())['clients']
+assert len(clients) == 8 and 'c11' in clients and 'c0' not in clients, sorted(clients)   # at most 8 clients, the oldest are dropped
+assert host.stream.kbps() >= 0
+print('PASS: /ping (game clock, auth), /stats (host + game + client reports, auth/origin/validation, 8 clients max)')
 sys.stdout.flush()
 os._exit(0)   # daemon server threads still hold sockets: skip interpreter teardown (it can abort on a stderr lock)

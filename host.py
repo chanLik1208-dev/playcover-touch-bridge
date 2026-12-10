@@ -62,6 +62,9 @@ capture_started = False
 capture_start_lock = threading.Lock()
 startup_status = {}
 frame_times = deque(maxlen=120)
+client_stats = {}   # id -> (monotonic time, stats dict) pushed by the clients' debug overlays (POST /stats), served back by GET /stats
+client_stats_lock = threading.Lock()
+STARTED = time.monotonic()
 KEEPALIVE = struct.pack('!IBQ', 9, 3, 0)   # packet type 3: sent to idle viewers so dead sockets are noticed
 
 
@@ -157,6 +160,32 @@ def validate_viewport(req):
     if not (VIEWPORT_MIN <= w <= VIEWPORT_MAX and VIEWPORT_MIN <= h <= VIEWPORT_MAX) or w > h * VIEWPORT_ASPECT or h > w * VIEWPORT_ASPECT:
         raise ValueError('Viewport out of range')
     return {'op': 'viewport', 'w': w, 'h': h}
+
+
+def validate_client_stats(req):
+    """POST /stats {"id": "...", "stats": {...}}: what a client's debug overlay measured (served back by GET /stats)."""
+    ident, stats = (req.get('id'), req.get('stats')) if isinstance(req, dict) else (None, None)
+    if not isinstance(ident, str) or not 1 <= len(ident) <= 32 or not all(c.isalnum() or c in '-_' for c in ident) or not isinstance(stats, dict):
+        raise ValueError('Invalid stats')
+    return ident, stats
+
+
+def collect_stats():
+    """Everything the debug overlay shows, as JSON: this host's relay, the game's encoder / clock, and the last report of each client."""
+    game = None
+    try:
+        game = native({'op': 'stats'})
+    except (OSError, ValueError) as error:
+        game = {'error': str(error)}
+    now = time.monotonic()
+    with client_stats_lock:
+        for key in [k for k, (t, _) in client_stats.items() if now - t > 30]:
+            del client_stats[key]
+        clients = {k: {**v, 'ageMs': round((now - t) * 1000)} for k, (t, v) in client_stats.items()}
+    return {'inject': INJECT, 'uptimeS': round(now - STARTED), 'settings': stream_settings,
+            'host': {'viewers': len(stream.viewers), 'relayFps': stream.fps(), 'relayKbps': stream.kbps(), 'packets': stream.count, 'keyframes': stream.keys,
+                     'streamError': stream.error if FULL else capture_error},
+            'game': game, 'clients': clients}
 
 
 def native(req):
@@ -276,7 +305,9 @@ class NativeStream:
         self.config = None
         self.error = 'not connected yet'
         self.count = 0
+        self.keys = 0
         self.times = deque(maxlen=240)
+        self.byte_times = deque(maxlen=2000)   # (time, packet size) for the relay bitrate
 
     def send(self, message):
         with self.send_lock:
@@ -337,11 +368,18 @@ class NativeStream:
                 self.sock = None
             time.sleep(1)
 
+    def kbps(self):
+        now = time.monotonic()
+        recent = [(t, n) for t, n in list(self.byte_times) if now - t < 2]
+        return round(sum(n for _, n in recent) * 8 / 1000 / 2) if recent else 0
+
     def publish(self, ptype, packet):
+        self.byte_times.append((time.monotonic(), len(packet)))
         if ptype == 0:
             self.config = packet
         else:
             self.count += 1
+            self.keys += ptype == 1
             self.times.append(time.monotonic())
         with self.lock:
             viewers = list(self.viewers)
@@ -451,6 +489,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if url.path == '/ping' and authenticated:   # clock exchange + RTT for the debug overlay: the game's clock, same clock as the packet pts
+            try:
+                result = native({'op': 'ping'})
+            except (OSError, ValueError) as error:
+                return self.reply(503, {'error': str(error)})
+            if 'error' in result or 'nowUs' not in result:
+                return self.reply(503, {'error': result.get('error', 'ping not supported')})
+            return self.reply(200, {'ok': True, 'nowUs': result['nowUs'], 'ptsBaseUs': result.get('ptsBaseUs', 0)})
+        if url.path == '/stats' and authenticated:
+            return self.reply(200, collect_stats())
         if url.path == '/health' and authenticated:
             try:
                 if FULL:
@@ -507,7 +555,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_POST(self):
-        if self.path not in ('/input', '/settings', '/keyframe') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
+        if self.path not in ('/input', '/settings', '/keyframe', '/stats') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
             self.close_connection = True
             return self.reply(403, {'error': 'Unauthorized'})
         if self.headers.get('Origin') not in (None, f'{SCHEME}://127.0.0.1:{PORT}', f'{SCHEME}://{LAN_IP}:{PORT}'):
@@ -523,6 +571,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(count))
             if self.path == '/settings':
                 return self.reply(200, {'settings': apply_settings(req)})
+            if self.path == '/stats':
+                ident, stats = validate_client_stats(req)
+                with client_stats_lock:
+                    client_stats[ident] = (time.monotonic(), stats)
+                    while len(client_stats) > 8:
+                        del client_stats[min(client_stats, key=lambda k: client_stats[k][0])]
+                return self.reply(200, {'ok': True})
             if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive', 'text', 'viewport'):
                 raise ValueError('Invalid operation')
             if req['op'] == 'text':

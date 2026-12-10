@@ -23,11 +23,12 @@ else
   echo "skip: node not found, index.html hvcC check not run"
 fi
 if command -v node >/dev/null; then node ios/tests/viewport_check.mjs || status=1; fi   # index.html viewportPx (same vectors as Viewport.pixels)
+if command -v node >/dev/null; then node ios/tests/stats_check.mjs || status=1; fi   # index.html rolling stats / clock sync / latency (same vectors as StatMath, ClockSync)
 if command -v node >/dev/null; then node ios/tests/textdiff_check.mjs || status=1; fi   # index.html remote-keyboard diff (same vectors as TextDiff)
 
-./build/frametap_server $TOKEN 40 2>build/frametap_server.log &
+./build/frametap_server $TOKEN 40 build/frametap_stats.json 2>build/frametap_server.log &
 FT=$!
-python3 ios/tests/live_host.py full 19483 19482 $TOKEN build/ios_record_full.json >build/ios_host_full.log 2>&1 &
+FT_STATS_FILE=build/frametap_stats.json python3 ios/tests/live_host.py full 19483 19482 $TOKEN build/ios_record_full.json >build/ios_host_full.log 2>&1 &
 HF=$!
 if command -v ffmpeg >/dev/null; then
   ffmpeg -loglevel error -y -f lavfi -i testsrc=size=640x360 -frames:v 1 build/ios_test.jpg

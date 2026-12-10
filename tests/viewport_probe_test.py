@@ -290,6 +290,20 @@ try:
     errors = [host.native({'op': 'viewport', **b}) for b in bad]
     check(all('error' in e for e in errors), f'dylib rejects out-of-range / malformed viewports: {[e.get("error") for e in errors][:2]}...')
     check('error' not in host.native({'op': 'viewport', 'w': 3000, 'h': 1000}) and 'error' not in host.native({'op': 'viewport', 'w': 1000, 'h': 3000}) and 'error' not in host.native({'op': 'viewport', 'w': 200, 'h': 200}), 'exactly 3:1, 1:3 and the 200 px minimum pass validation')
+    # debug overlay ops in the real dylib: answered on the socket thread, game clock = CLOCK_UPTIME_RAW, same clock as the packet pts
+    t0 = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW) // 1000
+    ping = host.native({'op': 'ping'})
+    t1 = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW) // 1000
+    check(ping.get('ok') and t0 <= ping['nowUs'] <= t1 and ping['ptsBaseUs'] > 0 and ping['ptsBaseUs'] < ping['nowUs'],
+          f"ping: nowUs {ping['nowUs']} lies between the local readings {t0}..{t1} (same clock, round trip {t1 - t0} us), ptsBaseUs {ping['ptsBaseUs']}")
+    st = host.native({'op': 'stats'})
+    check(st.get('ok') and st['encoderMs']['n'] > 0 and st['encoderMs']['avg'] > 0 and st['framesEncoded'] > 0 and st['viewers'] == 1 and st['streaming'] is True,
+          f"stats: encoder {st['encoderMs']} ms, capture->send {st['captureToSendMs']} ms, {st['encoderFps']} fps, encoded {st['framesEncoded']}, busy skips {st['skippedBusy']}")
+    for op in ('ping', 'stats'):   # these ops skip the main queue but not the token check
+        with socket.create_connection(('127.0.0.1', NATIVE_PORT), timeout=3) as conn:
+            conn.sendall((json.dumps({'op': op, 'token': 'wrong'}) + '\n').encode())
+            reply = json.loads(conn.makefile('rb').readline() or b'{}')
+        check(reply == {'error': 'unauthorized'}, f'{op} with a wrong token is refused: {reply}')
     probe.stop()
 
     # ---------------- visible window, no opt-in -> never touched ----------------
@@ -317,6 +331,9 @@ try:
     probe = Probe(min_dylib, headless=False)
     r = viewport(2622, 1206)
     check(r == {'error': 'viewport needs full mode'}, f'minimal build answers {r}')
+    ping = host.native({'op': 'ping'})
+    t1 = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW) // 1000
+    check(ping.get('ok') and 0 < t1 - ping['nowUs'] < 2_000_000 and ping['ptsBaseUs'] == 0 and 'encoderMs' not in host.native({'op': 'stats'}), f'minimal build: ping gives the game clock (no pts base), stats has no encoder numbers ({ping})')
     probe.stop()
     probe = None
 finally:

@@ -183,6 +183,29 @@ final class PlayTouchAPI {
         return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
     }
 
+    /// GET /ping：時鐘交換用。回覆的 nowUs 是遊戲的時鐘（和封包 pts 同一條），ptsBaseUs 是 pts = 0 時的時鐘讀數。
+    func ping() async throws -> PingReply {
+        let (data, http) = try await perform(request("/ping", timeout: 4))
+        try check(data, http)
+        guard let r = try? JSONDecoder().decode(PingReply.self, from: data) else { throw APIError.badResponse }
+        return r
+    }
+
+    /// GET /stats 裡 game 那一段（Mac 端編碼器統計）；舊 host 沒有這個路徑就丟錯。
+    func macStats() async throws -> MacStats? {
+        struct Reply: Decodable { var game: MacStats? }
+        let (data, http) = try await perform(request("/stats", timeout: 4))
+        try check(data, http)
+        return (try? JSONDecoder().decode(Reply.self, from: data))?.game
+    }
+
+    /// POST /stats：把手機端量到的數字交給 host，筆電可以用 GET /stats 一起看。
+    func postStats(id: String, _ snapshot: DebugSnapshot) async {
+        struct Body: Encodable { var id: String; var stats: DebugSnapshot }
+        guard let body = try? JSONEncoder().encode(Body(id: id, stats: snapshot)) else { return }
+        _ = try? await perform(request("/stats", method: "POST", body: body, timeout: 4))
+    }
+
     func keyframe() async {
         _ = try? await perform(request("/keyframe", method: "POST", body: Data("{}".utf8)))
     }

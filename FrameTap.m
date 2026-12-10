@@ -77,6 +77,24 @@ static _Atomic long gPendingBytes;
 static _Atomic uint64_t gNextCapture, gT0;
 static _Atomic bool gDeepHooks;
 static _Atomic int gTargetW, gTargetH;               // output size of the most recent capture; frames of an older size are dropped
+
+// ---- statistics for the debug overlay (ftStats / ftClockInfo, read through the touch bridge's "ping" / "stats" ops) ----
+// Rings of (time, value) samples; summaries cover the last 5 s. All times are CLOCK_UPTIME_RAW nanoseconds, the clock of ftNow(),
+// which is also the clock of the packet pts: capture time = ptsBase + pts, where ptsBase = gT0 (the clock value at pts 0).
+#define FT_RING 512
+typedef struct { uint64_t t[FT_RING]; float v[FT_RING]; int head, n; } FTRing;
+static os_unfair_lock gStatLock = OS_UNFAIR_LOCK_INIT;
+static FTRing gEncRing, gSendRing;                   // encoder submit -> output callback (ms); capture -> handed to the sockets (ms)
+static _Atomic uint64_t gStatSkipBusy, gStatDropBackpressure, gStatEncoded, gStatKeys, gStatEncodeErrors;
+typedef struct { uint64_t captureNs, submitNs; } FTFrameInfo;   // travels through VTCompressionSession as the frame refcon
+
+static void ftRingAdd(FTRing *r, uint64_t t, float v) {
+    os_unfair_lock_lock(&gStatLock);
+    r->t[r->head] = t; r->v[r->head] = v;
+    r->head = (r->head + 1) % FT_RING;
+    if (r->n < FT_RING) r->n++;
+    os_unfair_lock_unlock(&gStatLock);
+}
 static dispatch_queue_t gEncodeQueue, gSendQueue, gPrepQueue;
 
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;   // guards the items below
@@ -151,14 +169,15 @@ static void ftDropClient(int i) {   // gSendQueue only
     ftUpdateStreaming();
 }
 
-static void ftBroadcast(uint8_t type, uint64_t pts, NSData *payload) {
+static void ftBroadcast(uint8_t type, uint64_t pts, NSData *payload, uint64_t captureNs) {
     if (payload.length + 9 > FT_MAX_PACKET) return;
-    if (type == FTKey) atomic_store(&gSkipUntilKey, false);
+    if (type == FTKey) { atomic_store(&gSkipUntilKey, false); atomic_fetch_add(&gStatKeys, 1); }
     if (type == FTDelta) {
-        if (atomic_load(&gSkipUntilKey)) return;
+        if (atomic_load(&gSkipUntilKey)) { atomic_fetch_add(&gStatDropBackpressure, 1); return; }
         if (atomic_load(&gPendingBytes) > FT_MAX_PENDING) {   // sockets are backed up: skip to the next keyframe
             atomic_store(&gSkipUntilKey, true);
             atomic_store(&gForceKey, true);
+            atomic_fetch_add(&gStatDropBackpressure, 1);
             return;
         }
     }
@@ -178,6 +197,7 @@ static void ftBroadcast(uint8_t type, uint64_t pts, NSData *payload) {
             if (type == FTKey) gClients[i].needKey = false;
             i++;
         }
+        if (captureNs) { uint64_t done = ftNow(); ftRingAdd(&gSendRing, done, done > captureNs ? (float)((done - captureNs) / 1e6) : 0); }
     });
 }
 
@@ -213,8 +233,13 @@ static NSData *ftParameterSets(CMFormatDescriptionRef fd, int codec) {
 
 static void ftOutput(void *refcon, void *frameRefcon, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
     int codec = (int)(intptr_t)refcon;   // the codec of the session that produced this frame
+    FTFrameInfo info = {0, 0};
+    if (frameRefcon) { info = *(FTFrameInfo *)frameRefcon; free(frameRefcon); }
     atomic_fetch_sub(&gInFlight, 1);
-    if (status != noErr || !sb || !CMSampleBufferDataIsReady(sb)) return;
+    if (status != noErr || !sb || !CMSampleBufferDataIsReady(sb)) { atomic_fetch_add(&gStatEncodeErrors, 1); return; }
+    uint64_t outNs = ftNow();
+    if (info.submitNs) ftRingAdd(&gEncRing, outNs, (float)((outNs - info.submitNs) / 1e6));
+    atomic_fetch_add(&gStatEncoded, 1);
     bool key = true;
     CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     if (att && CFArrayGetCount(att)) {
@@ -250,9 +275,9 @@ static void ftOutput(void *refcon, void *frameRefcon, OSStatus status, VTEncodeI
     if (key) {
         NSData *config = ftParameterSets(fd, codec);
         if (!config) return;
-        ftBroadcast(FTConfig, pts, config);
+        ftBroadcast(FTConfig, pts, config, 0);
     }
-    ftBroadcast(key ? FTKey : FTDelta, pts, annexb);
+    ftBroadcast(key ? FTKey : FTDelta, pts, annexb, info.captureNs);
 }
 
 static void ftSetProp(VTCompressionSessionRef s, CFStringRef key, CFTypeRef value) {
@@ -314,7 +339,7 @@ static BOOL ftEnsureSession(int w, int h) {
     return YES;
 }
 
-static void ftEncode(CVPixelBufferRef pb, uint64_t ptsUs) {
+static void ftEncode(CVPixelBufferRef pb, uint64_t ptsUs, uint64_t captureNs) {
     int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
     // A frame that was captured at the previous size, still in flight after a resize, must not re-create the old session.
     if (w != atomic_load(&gTargetW) || h != atomic_load(&gTargetH)) { atomic_fetch_sub(&gInFlight, 1); return; }
@@ -324,9 +349,11 @@ static void ftEncode(CVPixelBufferRef pb, uint64_t ptsUs) {
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     NSDictionary *props = nil;
     if (atomic_exchange(&gForceKey, false)) props = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+    FTFrameInfo *info = malloc(sizeof(FTFrameInfo));
+    if (info) { info->captureNs = captureNs; info->submitNs = ftNow(); }
     OSStatus r = VTCompressionSessionEncodeFrame(gSession, pb, CMTimeMake((int64_t)ptsUs, 1000000), kCMTimeInvalid,
-                                                 (__bridge CFDictionaryRef)props, NULL, NULL);
-    if (r != noErr) { atomic_fetch_sub(&gInFlight, 1); ftWarnOnce([NSString stringWithFormat:@"EncodeFrame failed (%d)", (int)r]); }
+                                                 (__bridge CFDictionaryRef)props, info, NULL);
+    if (r != noErr) { free(info); atomic_fetch_add(&gStatEncodeErrors, 1); atomic_fetch_sub(&gInFlight, 1); ftWarnOnce([NSString stringWithFormat:@"EncodeFrame failed (%d)", (int)r]); }
     if ((++gFrameCount % 120) == 0) { os_unfair_lock_lock(&gLock); CVMetalTextureCacheRef c = gTexCache; if (c) CVMetalTextureCacheFlush(c, 0); os_unfair_lock_unlock(&gLock); }
 }
 
@@ -418,7 +445,7 @@ static void ftCapture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<
     uint64_t interval = 1000000000ull / (uint64_t)MAX(1, atomic_load(&gFps));
     uint64_t next = atomic_load(&gNextCapture);
     if (now + interval / 4 < next) return;
-    if (atomic_load(&gInFlight) >= FT_MAX_INFLIGHT) return;
+    if (atomic_load(&gInFlight) >= FT_MAX_INFLIGHT) { atomic_fetch_add(&gStatSkipBusy, 1); return; }
 
     MTLPixelFormat sf = src.pixelFormat;
     BOOL srgb = NO;
@@ -450,7 +477,7 @@ static void ftCapture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<
     NSDictionary *aux = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @6};
     CVReturn rv = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, (__bridge CFDictionaryRef)aux, &pb);
     CVPixelBufferPoolRelease(pool);
-    if (rv != kCVReturnSuccess || !pb) return;   // threshold reached: encoder is behind, drop
+    if (rv != kCVReturnSuccess || !pb) { atomic_fetch_add(&gStatSkipBusy, 1); return; }   // threshold reached: encoder is behind, drop
 
     CVMetalTextureCacheRef cache;
     os_unfair_lock_lock(&gLock); cache = gTexCache; os_unfair_lock_unlock(&gLock);
@@ -494,7 +521,7 @@ static void ftCapture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<
             CVPixelBufferRelease(pb);
             return;
         }
-        dispatch_async(gEncodeQueue, ^{ ftEncode(pb, ptsUs); CVPixelBufferRelease(pb); });
+        dispatch_async(gEncodeQueue, ^{ ftEncode(pb, ptsUs, now); CVPixelBufferRelease(pb); });
     }];
     if (own) [cb commit];
 }
@@ -599,6 +626,50 @@ static id hNextDrawable(CAMetalLayer *self, SEL c) {
         os_unfair_lock_unlock(&gLock);
         if (!atomic_load(&gDeepHooks)) ftInstallDeepHooks(self, d);
     }
+    return d;
+}
+
+// Summary of the samples of one ring from the last 5 s: {avg, p95, max, n} in ms.
+static NSDictionary *ftRingSummary(FTRing *r, uint64_t now) {
+    float vals[FT_RING]; int n = 0;
+    os_unfair_lock_lock(&gStatLock);
+    for (int i = 0; i < r->n; i++) if (now - r->t[i] < 5000000000ull) vals[n++] = r->v[i];
+    os_unfair_lock_unlock(&gStatLock);
+    if (!n) return @{@"avg": @0, @"p95": @0, @"max": @0, @"n": @0};
+    double sum = 0; float mx = 0;
+    for (int i = 0; i < n; i++) { sum += vals[i]; mx = MAX(mx, vals[i]); }
+    for (int i = 1; i < n; i++) { float k = vals[i]; int j = i - 1; while (j >= 0 && vals[j] > k) { vals[j + 1] = vals[j]; j--; } vals[j + 1] = k; }   // insertion sort, n <= 512
+    float p95 = vals[(int)ceil(0.95 * n) - 1];
+    return @{@"avg": @(round(sum / n * 100) / 100), @"p95": @(round(p95 * 100) / 100), @"max": @(round(mx * 100) / 100), @"n": @(n)};
+}
+
+// Cheap clock reading for the "ping" op (never takes the main thread): the game clock now and the clock value at pts 0 (0 = none yet).
+NSDictionary *ftClockInfo(void) {
+    return @{@"nowUs": @(ftNow() / 1000), @"ptsBaseUs": @(atomic_load(&gT0) / 1000)};
+}
+
+// Encoder / sender statistics for the "stats" op. encoderMs = VTCompressionSession submit -> output callback,
+// captureToSendMs = capture (pts) -> packet handed to the client sockets; skippedBusy = frames not captured because the
+// encoder pipeline was full (in flight limit / buffer pool), droppedBackpressure = delta frames dropped because the sockets were backed up.
+NSDictionary *ftStats(void) {
+    uint64_t now = ftNow();
+    NSMutableDictionary *d = [ftClockInfo() mutableCopy];
+    d[@"encoderMs"] = ftRingSummary(&gEncRing, now);
+    d[@"captureToSendMs"] = ftRingSummary(&gSendRing, now);
+    double fps = 0;
+    os_unfair_lock_lock(&gStatLock);
+    int count = 0; uint64_t first = UINT64_MAX, last = 0;
+    for (int i = 0; i < gEncRing.n; i++) if (now - gEncRing.t[i] < 2000000000ull) { count++; first = MIN(first, gEncRing.t[i]); last = MAX(last, gEncRing.t[i]); }
+    if (count > 1 && last > first) fps = (count - 1) / ((last - first) / 1e9);
+    os_unfair_lock_unlock(&gStatLock);
+    d[@"encoderFps"] = @(round(fps * 10) / 10);
+    d[@"framesEncoded"] = @(atomic_load(&gStatEncoded));
+    d[@"keyframes"] = @(atomic_load(&gStatKeys));
+    d[@"skippedBusy"] = @(atomic_load(&gStatSkipBusy));
+    d[@"droppedBackpressure"] = @(atomic_load(&gStatDropBackpressure));
+    d[@"encodeErrors"] = @(atomic_load(&gStatEncodeErrors));
+    d[@"streaming"] = @(atomic_load(&gStreaming));
+    d[@"viewers"] = @(atomic_load(&gClientCount));
     return d;
 }
 
