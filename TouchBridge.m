@@ -17,6 +17,7 @@ static NSTimeInterval lastInput;
 // Diagnostics only (deliveredEvents / maxSimultaneousTouches). Compiled into TouchBridgeFull.dylib only,
 // so the minimal build does not swizzle -[UIApplication sendEvent:] at all.
 static NSUInteger delivered, maxDelivered;
+extern NSDictionary *ptDisplayApply(NSDictionary *req);    // Viewport.m: {"op":"display","x","y","w","h"} | {"op":"display","off":true}
 extern NSDictionary *ptViewportApply(NSDictionary *req);   // Viewport.m: {"op":"viewport","w":px,"h":px}
 extern NSDictionary *ptViewportInfo(void);                 // Viewport.m: window / drawable / encoder sizes for status replies
 extern NSDictionary *ftClockInfo(void);                    // FrameTap.m: {nowUs, ptsBaseUs}
@@ -176,6 +177,13 @@ static NSDictionary *handle(NSDictionary *req) {
         return ptViewportApply(req);
 #else
         return @{@"error": @"viewport needs full mode"};
+#endif
+    }
+    if ([req[@"op"] isEqual:@"display"]) {
+#ifdef PLAYTOUCH_FULL
+        return ptDisplayApply(req);
+#else
+        return @{@"error": @"display needs full mode"};
 #endif
     }
     Class cls = NSClassFromString(@"PTFakeMetaTouch");

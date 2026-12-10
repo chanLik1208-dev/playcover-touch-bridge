@@ -38,9 +38,12 @@ struct HostStatus: Decodable {
     var window: PixelSize?         // Mac 上遊戲視窗內容區的大小（點）；full 模式才有
     var drawable: PixelSize?       // 遊戲 Metal 畫布的像素大小（有人在看時才知道）
     var encoded: PixelSize?        // 編碼出來的影像大小
+    var notice: String?            // host 的提示（例如改用 120Hz 虛擬螢幕）；noticeId 變了才是新的一則
+    var noticeEn: String?
+    var noticeId: Int?
 
     init() {}
-    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard, window, drawable, encoded }
+    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard, window, drawable, encoded, notice, noticeEn, noticeId }
     // host 的 windowReady 是數字（0/1），也可能是布林；兩種都要收，否則整個回覆解析失敗、觸控永遠不送
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
@@ -53,6 +56,9 @@ struct HostStatus: Decodable {
         window = try? c.decode(PixelSize.self, forKey: .window)
         drawable = try? c.decode(PixelSize.self, forKey: .drawable)
         encoded = try? c.decode(PixelSize.self, forKey: .encoded)
+        notice = try? c.decode(String.self, forKey: .notice)
+        noticeEn = try? c.decode(String.self, forKey: .noticeEn)
+        noticeId = try? c.decode(Int.self, forKey: .noticeId)
     }
 }
 

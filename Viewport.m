@@ -2,6 +2,7 @@
 //
 // Compiled only into TouchBridgeFull.dylib (-DPLAYTOUCH_FULL). TouchBridge.m calls ptViewportApply() for the op
 //   {"op":"viewport","w":<px>,"h":<px>}
+// and ptDisplayApply() for {"op":"display","x","y","w","h"} / {"op":"display","off":true} (move the window onto the host's 120 Hz virtual display and back)
 // and ptViewportInfo() to put the window / drawable / encoder sizes into every status reply.
 //
 // The game uses PlayCover's "Resizable" resolution, so its render size follows the window. This file resizes the game's NSWindow
@@ -35,6 +36,8 @@ extern void ftSetClientWidth(int w);     // FrameTap.m
 #define VP_DEBOUNCE 0.3             // seconds between two resizes
 #define VP_ASPECT_TOLERANCE 0.01    // relative
 
+static BOOL gVpOnVirtual, gVpSaved;   // the window sits on the 120 Hz virtual display (op "display"); its previous frame is kept for the way back
+static CGRect gVpSavedFrame;
 static NSTimeInterval gVpLastApply = -1000;
 static BOOL gVpTrailing;
 static int gVpWantW, gVpWantH;
@@ -86,6 +89,13 @@ NSDictionary *ptViewportInfo(void) {
         info[@"windowPx"] = vpSize(c.width * scale, c.height * scale);
         info[@"backingScale"] = @(scale);
     }
+    id screen = w ? vpGetId(w, "screen") : nil;   // the display the window is on decides the CADisplayLink rate
+    if (screen) {
+        SEL maxSel = sel_registerName("maximumFramesPerSecond");
+        NSInteger maxFps = [screen respondsToSelector:maxSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(screen, maxSel) : 0;
+        id number = [vpGetId(screen, "deviceDescription") objectForKey:@"NSScreenNumber"];
+        info[@"screen"] = @{@"maxFps": @(maxFps), @"displayID": number ?: @0, @"virtual": @(gVpOnVirtual)};
+    }
     [info addEntriesFromDictionary:ftSizeInfo()];
     info[@"adapt"] = @(vpEnabled());
     return info;
@@ -95,6 +105,7 @@ NSDictionary *ptViewportInfo(void) {
 static NSString *vpResize(int pw, int ph) {
     id win = vpGameWindow();
     if (!win) return @"no game window yet";
+    if (gVpOnVirtual) return @"on virtual display";   // the window fills the virtual display; the host restarts that for a new aspect
     double aspect = (double)pw / ph;
     CGSize current = vpContentSize(win);
     if (current.width > 0 && current.height > 0 && fabs(aspect / (current.width / current.height) - 1) <= VP_ASPECT_TOLERANCE) return @"aspect unchanged";
@@ -156,5 +167,30 @@ NSDictionary *ptViewportApply(NSDictionary *req) {
     NSString *reason = vpResize((int)w, (int)h);
     if (!reason) gVpLastApply = now;
     return vpReply((int)w, (int)h, reason == nil, reason, NO);
+}
+
+// {"op":"display","x":..,"y":..,"w":..,"h":..} moves the window onto a display (CG global coordinates, top-left origin) and makes it fill it;
+// {"op":"display","off":true} moves it back to where it was. In-process NSWindow setFrame, no Accessibility permission.
+NSDictionary *ptDisplayApply(NSDictionary *req) {
+    if (!vpEnabled()) return @{@"error": @"display needs PLAYTOUCH_HEADLESS=1 or PLAYTOUCH_ADAPT=1"};
+    id win = vpGameWindow();
+    if (!win) return @{@"error": @"no game window yet"};
+    if ([req[@"off"] isEqual:@YES]) {
+        if (gVpSaved) ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), gVpSavedFrame, YES);
+        gVpOnVirtual = gVpSaved = NO;
+    } else {
+        BOOL ok = YES;
+        NSInteger x = vpInt(req[@"x"], &ok), y = vpInt(req[@"y"], &ok), w = vpInt(req[@"w"], &ok), h = vpInt(req[@"h"], &ok);
+        if (!ok || w < VP_MIN_PX || w > VP_MAX_PX || h < VP_MIN_PX || h > VP_MAX_PX || llabs((long long)x) > 100000 || llabs((long long)y) > 100000) return @{@"error": @"Invalid display"};
+        if (!gVpSaved) { gVpSavedFrame = vpGetRect(win, "frame"); gVpSaved = YES; }
+        double primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;   // NSWindow y runs up from the main display's bottom edge
+        CGRect content = CGRectMake((double)x, primaryHeight - (double)(y + h), (double)w, (double)h);
+        ((void (*)(id, SEL, CGSize))objc_msgSend)(win, sel_registerName("setContentAspectRatio:"), CGSizeMake(w, h));
+        ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), vpRectFor(win, "frameRectForContentRect:", content), YES);
+        gVpOnVirtual = YES;
+    }
+    NSMutableDictionary *r = [@{@"ok": @YES, @"display": @{@"virtual": @(gVpOnVirtual)}} mutableCopy];
+    [r addEntriesFromDictionary:ptViewportInfo()];
+    return r;
 }
 #endif

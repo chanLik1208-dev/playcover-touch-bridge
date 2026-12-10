@@ -105,6 +105,37 @@ final class PlayViewController: UIViewController {
         keyboard.onReopenAvailable = { [weak self] available in self?.keyboardButton.isHidden = !available }
     }
 
+    // 一次性的可關閉提示（host 改用 120Hz 虛擬螢幕時用）：點一下收起，否則 14 秒後自己消失
+    private var toast: UILabel?
+    private func showToast(_ text: String) {
+        toast?.removeFromSuperview()
+        let label = PaddedLabel()
+        label.text = text
+        label.font = .systemFont(ofSize: 13)
+        label.textColor = .white
+        label.numberOfLines = 0
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        label.layer.cornerRadius = 12
+        label.layer.masksToBounds = true
+        label.isUserInteractionEnabled = true
+        label.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(dismissToast)))
+        label.accessibilityTraits = .button
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.8),
+        ])
+        toast = label
+        DispatchQueue.main.asyncAfter(deadline: .now() + 14) { [weak self, weak label] in if let label, label === self?.toast { self?.dismissToast() } }
+    }
+    @objc private func dismissToast() {
+        guard let label = toast else { return }
+        toast = nil
+        UIView.animate(withDuration: 0.2, animations: { label.alpha = 0 }) { _ in label.removeFromSuperview() }
+    }
+
     private func wireSession() {
         let renderer = video.displayLayer.sampleBufferRenderer
         let debug = session.debug
@@ -121,6 +152,7 @@ final class PlayViewController: UIViewController {
         session.onImage = { [weak self] image in self?.video.setImage(image) }
         session.onAspect = { [weak self] a in self?.video.aspect = a }
         session.onStatus = { [weak self] text in self?.statusLabel.text = text }
+        session.onNotice = { [weak self] text in self?.showToast(text) }
         session.onMode = { [weak self] mode in
             guard let self else { return }
             video.showImages(mode == .minimal)
@@ -484,5 +516,18 @@ final class PlayViewController: UIViewController {
             await session.pause()
             if box.id != .invalid { app.endBackgroundTask(box.id) }
         }
+    }
+}
+
+private final class PaddedLabel: UILabel {
+    private let inset = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+    override func drawText(in rect: CGRect) { super.drawText(in: rect.inset(by: inset)) }
+    override var intrinsicContentSize: CGSize {
+        let s = super.intrinsicContentSize
+        return CGSize(width: s.width + inset.left + inset.right, height: s.height + inset.top + inset.bottom)
+    }
+    override func textRect(forBounds bounds: CGRect, limitedToNumberOfLines n: Int) -> CGRect {
+        let r = super.textRect(forBounds: bounds.inset(by: inset), limitedToNumberOfLines: n)
+        return CGRect(x: r.origin.x - inset.left, y: r.origin.y - inset.top, width: r.width + inset.left + inset.right, height: r.height + inset.top + inset.bottom)
     }
 }

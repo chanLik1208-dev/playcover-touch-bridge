@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -72,6 +73,11 @@ frame_times = deque(maxlen=120)
 client_stats = {}   # id -> (monotonic time, stats dict) pushed by the clients' debug overlays (POST /stats), served back by GET /stats
 client_stats_lock = threading.Lock()
 STARTED = time.monotonic()
+VD_DEFAULT_SIZE = (2556, 1179)   # virtual display size until a client reports its viewport
+vd_lock = threading.RLock()
+vd = {}            # active virtual display: {'proc', 'displayID', 'x', 'y', 'w', 'h', 'hz'}; empty = none
+vd_notice = {'id': 0, 'zh': '', 'en': ''}   # shown once by each client (dismissible toast), keyed by id
+last_viewport = []   # [w, h] of the newest client viewport
 KEEPALIVE = struct.pack('!IBQ', 9, 3, 0)   # packet type 3: sent to idle viewers so dead sockets are noticed
 
 
@@ -137,6 +143,7 @@ def apply_settings(value):
             stream.send(native_params(wanted))
             stream_settings = applied_settings = wanted
             save_settings(wanted)
+        ensure_display()
         return wanted
     if wanted['fps'] not in JPEG_FPS or wanted['width'] not in JPEG_WIDTHS:
         raise ValueError('This FPS or resolution needs full mode (PLAYTOUCH_INJECT=full)')
@@ -177,6 +184,97 @@ def validate_viewport(req):
     return {'op': 'viewport', 'w': w, 'h': h}
 
 
+# ---- 120 fps: the game's CADisplayLink follows the display its window is on. A 60 Hz Mac panel caps it at 60 even without vsync,
+# so (full + headless mode, effective fps 120, window's display < 120 Hz) the window is moved onto a 120 Hz virtual display. ----
+def set_notice(zh, en):
+    vd_notice.update(id=vd_notice['id'] + 1, zh=zh, en=en)
+    print(zh, flush=True)
+
+
+def clear_notice():
+    vd_notice.update(zh='', en='')
+
+
+def notice_fields():
+    return {'notice': vd_notice['zh'], 'noticeEn': vd_notice['en'], 'noticeId': vd_notice['id']}
+
+
+def stop_display(restore=True):
+    with vd_lock:
+        proc = vd.get('proc')
+        if restore and proc and proc.poll() is None:
+            try:
+                native({'op': 'display', 'off': True})   # window first, then the display goes away
+            except (OSError, ValueError):
+                pass
+        vd.clear()
+        if proc:
+            try:
+                proc.stdin.close()   # EOF = the helper destroys the display and exits
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+
+
+def start_display(w, h):
+    build_virtualdisplay()
+    log = open(BUILD / 'virtualdisplay.log', 'ab')
+    proc = subprocess.Popen([str(BUILD / 'virtualdisplay'), str(w), str(h), '120'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+    try:
+        if not select.select([proc.stdout], [], [], 8)[0]:
+            raise ValueError('virtual display helper timed out')
+        info = json.loads(proc.stdout.readline())
+        reply = native({'op': 'display', 'x': info['x'], 'y': info['y'], 'w': info['w'], 'h': info['h']})
+        if 'error' in reply:
+            raise ValueError(reply['error'])
+    except (ValueError, OSError, KeyError) as error:
+        vd['proc'] = proc
+        stop_display(restore=False)
+        raise ValueError(str(error))
+    vd.update(proc=proc, **info)
+
+
+def ensure_display():
+    """Called when the fps setting or the client's viewport changes, and at startup: starts / stops / resizes the virtual display."""
+    if not FULL or not HEADLESS_ASKED:
+        return
+    with vd_lock:
+        if vd and vd['proc'].poll() is not None:   # the helper died: macOS already moved the window back
+            vd.clear()
+            clear_notice()
+        want = stream_settings['fps'] >= 120
+        if not want:
+            if vd:
+                stop_display()
+                clear_notice()
+                print('已關閉 120Hz 虛擬螢幕，遊戲視窗回到 Mac 螢幕。', flush=True)
+            return
+        size = tuple(last_viewport) or VD_DEFAULT_SIZE
+        if vd:
+            if abs(size[0] / size[1] / (vd['w'] / vd['h']) - 1) > 0.01:   # the client's aspect changed: rebuild at the new size
+                stop_display()
+            else:
+                return
+        else:
+            try:
+                screen = native({'op': 'status'}).get('screen') or {}
+            except (OSError, ValueError):
+                return
+            if not screen.get('maxFps') or screen['maxFps'] >= 120:
+                return   # the window's own display already does 120 Hz (or the game has no window yet): nothing extra
+        try:
+            start_display(*size)
+        except (ValueError, OSError) as error:
+            set_notice('無法建立 120Hz 虛擬螢幕（' + str(error) + '），遊戲只能維持在 Mac 螢幕的 60fps。',
+                       'Could not create the 120 Hz virtual display (' + str(error) + '); the game stays at the Mac display\'s 60 fps.')
+            return
+        set_notice('Mac 螢幕只有 60Hz，已改用 120Hz 虛擬螢幕讓遊戲跑 120fps。遊戲內的幀率選項可能也要設成 120；MacBook Air 沒有風扇，長時間可能因過熱而降頻。',
+                   'The Mac display is only 60 Hz, so a 120 Hz virtual display is now used to let the game run at 120 fps. The game\'s own FPS option may also need to be set to 120, and a fanless MacBook Air may thermal-throttle after a while.')
+
+
 def validate_client_stats(req):
     """POST /stats {"id": "...", "stats": {...}}: what a client's debug overlay measured (served back by GET /stats)."""
     ident, stats = (req.get('id'), req.get('stats')) if isinstance(req, dict) else (None, None)
@@ -197,7 +295,10 @@ def collect_stats():
         for key in [k for k, (t, _) in client_stats.items() if now - t > 30]:
             del client_stats[key]
         clients = {k: {**v, 'ageMs': round((now - t) * 1000)} for k, (t, v) in client_stats.items()}
-    return {'inject': INJECT, 'uptimeS': round(now - STARTED), 'settings': stream_settings,
+    with vd_lock:
+        virtual = {'active': bool(vd), 'hz': vd.get('hz', 0), 'w': vd.get('w', 0), 'h': vd.get('h', 0), 'displayID': vd.get('displayID', 0),
+                   'presentFps': (game or {}).get('presentFps'), 'screen': (game or {}).get('screen')}
+    return {'inject': INJECT, 'uptimeS': round(now - STARTED), 'settings': stream_settings, 'virtualDisplay': virtual, **notice_fields(),
             'host': {'viewers': len(stream.viewers), 'relayFps': stream.fps(), 'relayKbps': stream.kbps(), 'packets': stream.count, 'keyframes': stream.keys,
                      'streamError': stream.error if FULL else capture_error},
             'game': game, 'clients': clients}
@@ -241,10 +342,19 @@ def build_capture():
         subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-O', '-target', 'arm64-apple-macos14.0', str(ROOT / 'Capture.swift'), '-o', str(capture)], check=True)
 
 
+def build_virtualdisplay():
+    helper = BUILD / 'virtualdisplay'
+    sources = [ROOT / 'VirtualDisplay.swift', ROOT / 'VirtualDisplayPrivate.h']
+    if not helper.exists() or helper.stat().st_mtime < max(source.stat().st_mtime for source in sources):
+        subprocess.run(['xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos14.0', '-import-objc-header', str(sources[1]), str(sources[0]), '-o', str(helper)], check=True)
+
+
 def build():
     BUILD.mkdir(exist_ok=True)
     build_dylib()
-    if not FULL:
+    if FULL:
+        build_virtualdisplay()
+    else:
         build_capture()
 
 
@@ -518,12 +628,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 if FULL:
                     return self.reply(200, {**native({'op': 'status'}), 'inject': INJECT, 'videoFrames': stream.count, 'captureError': stream.error,
-                                            'settings': stream_settings, 'encoderFPS': stream.fps(), 'viewers': len(stream.viewers)})
+                                            'settings': stream_settings, 'encoderFPS': stream.fps(), 'viewers': len(stream.viewers), **notice_fields(), 'virtualDisplay': {'active': bool(vd), 'hz': vd.get('hz', 0)}})
                 now = time.monotonic()
                 with frames:
                     recent = [t for t in frame_times if now - t < 2]
                 capture_fps = round((len(recent) - 1) / (recent[-1] - recent[0]), 1) if len(recent) > 1 else 0
-                return self.reply(200, {**native({'op': 'status'}), 'inject': INJECT, 'videoFrames': frame_number, 'captureError': capture_error, 'settings': stream_settings, 'captureFPS': capture_fps})
+                return self.reply(200, {**native({'op': 'status'}), 'inject': INJECT, 'videoFrames': frame_number, 'captureError': capture_error, 'settings': stream_settings, 'captureFPS': capture_fps, **notice_fields()})
             except (OSError, ValueError) as error:
                 return self.reply(503, {'error': str(error)})
         if url.path != '/video' or not self.valid_token(parse_qs(url.query).get('token', [''])[0]):
@@ -599,11 +709,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 req = validate_text(req)
             if req['op'] == 'viewport':
                 req = validate_viewport(req)
+                last_viewport[:] = [req['w'], req['h']]
                 result = native(req)
+                threading.Thread(target=ensure_display, daemon=True).start()   # a new aspect while the virtual display is up rebuilds it
                 if 'error' in result:   # minimal mode ("viewport needs full mode") or a build without it: not an error for the client
                     return self.reply(200, {'ok': False, 'ignored': True, 'error': result['error'], 'viewport': {'w': req['w'], 'h': req['h'], 'applied': False}})
                 return self.reply(200, result)
             result = native(req)
+            if req['op'] in ('status', 'keepalive') and 'error' not in result:
+                result = {**result, **notice_fields()}   # the clients poll these: they show the notice once, as a toast
             return self.reply(400 if 'error' in result else 200, result)
         except (ValueError, OSError) as error:
             self.close_connection = True
@@ -699,6 +813,7 @@ def main():
     startup_status = status
     if FULL:
         threading.Thread(target=stream.run, daemon=True).start()
+        threading.Thread(target=ensure_display, daemon=True).start()   # saved fps may already be 120
     else:
         start_screen_capture()
     url = f'{SCHEME}://{LAN_IP}:{PORT}/#{TOKEN}'
@@ -720,6 +835,7 @@ def main():
             native({'op': 'reset'})
         except OSError:
             pass
+        stop_display()
         server.server_close()
         for process in children:
             process.terminate()

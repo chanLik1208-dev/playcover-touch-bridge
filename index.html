@@ -143,11 +143,17 @@ const VP_MIN=200,VP_MAX=8192,VP_ASPECT=3;   // the same limits as host.py / View
 function viewportPx(width,height,dpr){let a=Math.max(width,height)*dpr,b=Math.min(width,height)*dpr;if(!(a>0&&b>0))return null;const k=Math.min(1,VP_MAX/a);a=Math.round(a*k);b=Math.round(b*k);if(a<VP_MIN||b<VP_MIN||a>b*VP_ASPECT)return null;return{w:a,h:b}}
 /*VIEWPORT-END*/
 let vpSent='',vpTimer=0,hostInfo=null;
+// ---- one-time host notice (e.g. the 120 Hz virtual display fallback): a dismissible toast, shown once per noticeId ----
+let noticeSeen=0;
+function showNotice(s){if(!s.noticeId||s.noticeId===noticeSeen)return;noticeSeen=s.noticeId;const zh=/^zh/i.test(navigator.language),text=zh?s.notice:(s.noticeEn||s.notice);if(!text)return;
+const old=document.querySelector('#notice');if(old)old.remove();const el=document.createElement('div');el.id='notice';el.setAttribute('role','status');el.textContent=text;
+el.style.cssText='position:fixed;left:50%;top:max(12px,env(safe-area-inset-top));transform:translateX(-50%);z-index:12;max-width:80vw;padding:8px 12px;border-radius:12px;background:#000c;color:#fff;font:13px/1.4 system-ui,sans-serif;cursor:pointer';
+el.onclick=()=>el.remove();document.body.appendChild(el);setTimeout(()=>el.remove(),14000)}
 async function syncViewport(){const v=viewportPx(innerWidth,innerHeight,window.devicePixelRatio||1);if(!v)return;const key=v.w+'x'+v.h;if(key===vpSent)return;vpSent=key;
 try{const r=await fetch('/input',{method:'POST',headers,body:JSON.stringify({op:'viewport',w:v.w,h:v.h})});if(r.status>=500||r.status===403)vpSent=''}catch(e){vpSent=''}}   // minimal mode / old host answer an error or ignore it: nothing to do
 addEventListener('resize',()=>{clearTimeout(vpTimer);vpTimer=setTimeout(syncViewport,250)});
 function hostText(s){const p=o=>o&&o.w&&o.h?o.w+'×'+o.h:'?';return s?'Mac window '+p(s.window)+' · game render '+p(s.drawable)+' · stream '+p(s.encoded):''}
-setInterval(async()=>{if(document.hidden)return;try{const t0=performance.now(),s=await rpc(fingers.size?'keepalive':'status');updateKeyboard(s.keyboard,t0);if(!s.windowReady)throw Error('Open the HSR window');if(!native){ratio=s.width/s.height;fit()}connected=true;hostInfo=s;syncViewport();if(!fingers.size)state.textContent=displayFPS+'/'+targetFPS+' fps · '+streamWidth+' px'}catch(e){connected=false;vpSent='';state.textContent=e.message}},900);
+setInterval(async()=>{if(document.hidden)return;try{const t0=performance.now(),s=await rpc(fingers.size?'keepalive':'status');updateKeyboard(s.keyboard,t0);if(!s.windowReady)throw Error('Open the HSR window');if(!native){ratio=s.width/s.height;fit()}connected=true;hostInfo=s;showNotice(s);syncViewport();if(!fingers.size)state.textContent=displayFPS+'/'+targetFPS+' fps · '+streamWidth+' px'}catch(e){connected=false;vpSent='';state.textContent=e.message}},900);
 const dialog=document.querySelector('#settingsDialog'),errorLabel=document.querySelector('#settingError'),applyButton=document.querySelector('#apply');
 function setFields(s){for(const k of ['fps','width','quality'])document.getElementById(k).value=s[k];if(s.bitrate!==undefined)document.getElementById('bitrate').value=s.bitrate;if(s.codec)document.querySelector('#codec').value=s.codec;document.querySelector('#showTouches').checked=s.showTouches;document.querySelector('#qualityValue').textContent=qText(s.quality)}
 function qText(v){return native?(v/10).toFixed(1)+' Mbit/s':v+'%'}

@@ -17,6 +17,8 @@ final class PlaySession {
     var onStatus: ((String) -> Void)?
     var onMode: ((Mode) -> Void)?
     var onAspect: ((Double) -> Void)?
+    var onNotice: ((String) -> Void)?              // host 的提示（每則只呼叫一次，例如改用 120Hz 虛擬螢幕）
+    private var shownNoticeId = 0
     var onConnected: (() -> Void)?                 // 第一次成功連上（可用來存進 Keychain）
     var onFatal: ((String) -> Void)?               // 不可重試的錯誤（憑證變了、token 被拒）
     var onKeyboard: ((KeyboardState) -> Void)?     // 每次狀態輪詢都會呼叫（遊戲的文字框是否取得焦點、鍵盤種類）
@@ -155,6 +157,11 @@ final class PlaySession {
                 connected = true
                 hostSizes = s
                 publishKeyboard(s.keyboard ?? .inactive)
+                if let id = s.noticeId, id != shownNoticeId {
+                    shownNoticeId = id
+                    let english = Locale.preferredLanguages.first?.hasPrefix("zh") != true
+                    if let text = english ? (s.noticeEn ?? s.notice) : s.notice, !text.isEmpty { onNotice?(text) }
+                }
                 await pushViewport()
                 if active.isEmpty { setStatus(summary()) }
             } catch {
