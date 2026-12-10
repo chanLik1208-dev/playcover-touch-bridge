@@ -40,6 +40,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <os/lock.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -70,7 +71,8 @@ enum { FTConfig = 0, FTKey = 1, FTDelta = 2 };
 
 // ---- shared state ----------------------------------------------------------------------------
 static NSString *gToken;
-static _Atomic int gFps = 60, gBitrate = 6000000, gMaxWidth = 1280;
+static _Atomic int gFps = 60, gBitrate = 20000000, gMaxWidth = 2560;
+static _Atomic int gClientW;                         // the client's viewport width in pixels (0 = unknown); output is never wider than this
 static _Atomic bool gClientPresent, gActive = true, gStreaming, gForceKey, gSkipUntilKey;
 static _Atomic int gInFlight, gClientCount;
 static _Atomic long gPendingBytes;
@@ -84,7 +86,9 @@ static _Atomic int gTargetW, gTargetH;               // output size of the most 
 #define FT_RING 512
 typedef struct { uint64_t t[FT_RING]; float v[FT_RING]; int head, n; } FTRing;
 static os_unfair_lock gStatLock = OS_UNFAIR_LOCK_INIT;
-static FTRing gEncRing, gSendRing;                   // encoder submit -> output callback (ms); capture -> handed to the sockets (ms)
+static FTRing gEncRing, gSendRing, gPresRing;   // gPresRing: presents of the game's main layer (while streaming)
+static NSDictionary *gRateInfo;       // what the encoder session reports for its rate control (under gStatLock)
+//                  // encoder submit -> output callback (ms); capture -> handed to the sockets (ms)
 static _Atomic uint64_t gStatSkipBusy, gStatDropBackpressure, gStatEncoded, gStatKeys, gStatEncodeErrors;
 static NSDictionary *gEncInfo;        // codec / profile / level / chroma / bit depth / colour tags of the last keyframe (under gStatLock)
 static NSDictionary *gSessionColour;  // colour properties read back from the current VTCompressionSession (under gStatLock)
@@ -136,6 +140,30 @@ static IMP ftSwizzle(Class cls, SEL sel, IMP imp) {
     return orig;
 }
 
+// fps > 60: let the game present faster than the display by turning off CAMetalLayer.displaySyncEnabled (Mac-only) while streaming.
+static __weak CAMetalLayer *gSyncLayer;   // main thread only
+static BOOL gSyncSaved;
+static _Atomic bool gSyncOff;
+static void ftUpdateDisplaySync(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        os_unfair_lock_lock(&gLock); CAMetalLayer *layer = gMainLayer; os_unfair_lock_unlock(&gLock);
+        BOOL want = atomic_load(&gStreaming) && atomic_load(&gFps) > 60 && layer;
+        SEL get = NSSelectorFromString(@"displaySyncEnabled"), set = NSSelectorFromString(@"setDisplaySyncEnabled:");
+        CAMetalLayer *old = gSyncLayer;
+        if (old && (!want || old != layer)) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(old, set, gSyncSaved);
+            gSyncLayer = nil; atomic_store(&gSyncOff, false);
+            FTLOG("displaySyncEnabled restored (%d)", (int)gSyncSaved);
+        }
+        if (want && !gSyncLayer && [layer respondsToSelector:set] && [layer respondsToSelector:get]) {
+            gSyncSaved = ((BOOL (*)(id, SEL))objc_msgSend)(layer, get);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, set, NO);
+            gSyncLayer = layer; atomic_store(&gSyncOff, true);
+            FTLOG("displaySyncEnabled off (was %d)", (int)gSyncSaved);
+        }
+    });
+}
+
 static void ftUpdateStreaming(void) {
     bool now = atomic_load(&gClientPresent) && atomic_load(&gActive);
     bool was = atomic_exchange(&gStreaming, now);
@@ -145,8 +173,10 @@ static void ftUpdateStreaming(void) {
         atomic_store(&gNextCapture, 0);
         atomic_store(&gT0, 0);
         FTLOG("streaming started");
+        ftUpdateDisplaySync();
     } else if (!now && was) {
         FTLOG("streaming stopped");
+        ftUpdateDisplaySync();
         dispatch_async(gEncodeQueue, ^{ extern void ftTeardownEncoder(void); ftTeardownEncoder(); });
     }
 }
@@ -358,6 +388,15 @@ static void ftApplyRates(void) {
     ftSetProp(gSession, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@(fps));
     ftSetProp(gSession, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(bitrate));
     ftSetProp(gSession, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@((int64_t)bitrate * 3 / 2 / 8), @1]);
+    // read back what the session really holds: a rejected key shows up as null instead of a silently low bitrate
+    NSMutableDictionary *r = [@{@"wantedBps": @(bitrate), @"lowLatencyRC": @(gLowLatencyRC)} mutableCopy];
+    CFTypeRef v = NULL;
+    if (VTSessionCopyProperty(gSession, kVTCompressionPropertyKey_AverageBitRate, NULL, &v) == noErr && v) { r[@"averageBps"] = (__bridge id)v; CFRelease(v); }
+    v = NULL;
+    if (VTSessionCopyProperty(gSession, kVTCompressionPropertyKey_DataRateLimits, NULL, &v) == noErr && v) { r[@"dataRateLimits"] = (__bridge id)v; CFRelease(v); }
+    os_unfair_lock_lock(&gStatLock);
+    gRateInfo = r;
+    os_unfair_lock_unlock(&gStatLock);
 }
 
 void ftTeardownEncoder(void) {
@@ -395,6 +434,9 @@ static BOOL ftEnsureSession(int w, int h) {
     ftSetProp(gSession, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
     ftSetProp(gSession, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
     ftSetProp(gSession, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    if (@available(iOS 15.0, macOS 12.0, *)) {   // quality floor: without it a rate-controlled encoder can sit at a very high QP on calm scenes (soft picture, ~1 Mbit/s)
+        ftSetProp(gSession, kVTCompressionPropertyKey_MaxAllowedFrameQP, (__bridge CFTypeRef)@34);
+    }
     if (!gLowLatencyRC) if (@available(iOS 16.0, macOS 13.0, *)) {   // low-latency RC is already speed-first and rejects this key
         ftSetProp(gSession, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     }
@@ -518,6 +560,7 @@ static void ftCapture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<
     if (!atomic_load(&gStreaming)) return;
     CAMetalLayer *layer = drawable.layer;
     if (!ftIsMainLayer(layer)) return;
+    ftRingAdd(&gPresRing, ftNow(), 0);
     id<MTLTexture> src = drawable.texture;
     if (!src) return;
     uint64_t now = ftNow();
@@ -545,7 +588,9 @@ static void ftCapture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<
     id<MTLRenderPipelineState> pipeU = nil, pipeS = nil;
     if (!ftPrepared(src.device, &pipeU, &pipeS)) return;
 
-    int sw = (int)src.width, sh = (int)src.height, maxW = atomic_load(&gMaxWidth);
+    int sw = (int)src.width, sh = (int)src.height, maxW = atomic_load(&gMaxWidth), cw = atomic_load(&gClientW);
+    if (maxW <= 0) maxW = cw > 0 ? cw : 7680;   // 0 = "native": the client's pixel width (capped by the drawable below)
+    else if (cw > 0) maxW = MIN(maxW, cw);       // never encode more pixels across than the client can show
     double scale = sw > maxW ? (double)maxW / sw : 1.0;
     int ow = MAX(2, ((int)(sw * scale)) & ~1), oh = MAX(2, ((int)(sh * scale)) & ~1);
     atomic_store(&gTargetW, ow); atomic_store(&gTargetH, oh);
@@ -699,11 +744,14 @@ static id hNextDrawable(CAMetalLayer *self, SEL c) {
         uint64_t now = ftNow();
         os_unfair_lock_lock(&gLock);
         CAMetalLayer *main = gMainLayer;
+        BOOL newMain = NO;
         if (area >= 64 * 64 && (!main || main == self || area >= gMainArea || now - gMainSeen > 2000000000ull)) {
+            newMain = main != self;
             gMainLayer = self; gMainArea = area; gMainSeen = now;
         }
         os_unfair_lock_unlock(&gLock);
         if (!atomic_load(&gDeepHooks)) ftInstallDeepHooks(self, d);
+        if (newMain && atomic_load(&gFps) > 60) ftUpdateDisplaySync();   // the main layer is only known once the game draws
     }
     return d;
 }
@@ -733,18 +781,26 @@ NSDictionary *ftSizeInfo(void);
 // Encoder / sender statistics for the "stats" op. encoderMs = VTCompressionSession submit -> output callback,
 // captureToSendMs = capture (pts) -> packet handed to the client sockets; skippedBusy = frames not captured because the
 // encoder pipeline was full (in flight limit / buffer pool), droppedBackpressure = delta frames dropped because the sockets were backed up.
+static double ftRingRate(FTRing *r, uint64_t now) {   // events per second over the last 2 s
+    double fps = 0;
+    os_unfair_lock_lock(&gStatLock);
+    int count = 0; uint64_t first = UINT64_MAX, last = 0;
+    for (int i = 0; i < r->n; i++) if (now - r->t[i] < 2000000000ull) { count++; first = MIN(first, r->t[i]); last = MAX(last, r->t[i]); }
+    if (count > 1 && last > first) fps = (count - 1) / ((last - first) / 1e9);
+    os_unfair_lock_unlock(&gStatLock);
+    return fps;
+}
+
 NSDictionary *ftStats(void) {
     uint64_t now = ftNow();
     NSMutableDictionary *d = [ftClockInfo() mutableCopy];
     d[@"encoderMs"] = ftRingSummary(&gEncRing, now);
     d[@"captureToSendMs"] = ftRingSummary(&gSendRing, now);
     double fps = 0;
-    os_unfair_lock_lock(&gStatLock);
-    int count = 0; uint64_t first = UINT64_MAX, last = 0;
-    for (int i = 0; i < gEncRing.n; i++) if (now - gEncRing.t[i] < 2000000000ull) { count++; first = MIN(first, gEncRing.t[i]); last = MAX(last, gEncRing.t[i]); }
-    if (count > 1 && last > first) fps = (count - 1) / ((last - first) / 1e9);
-    os_unfair_lock_unlock(&gStatLock);
+    fps = ftRingRate(&gEncRing, now);
     d[@"encoderFps"] = @(round(fps * 10) / 10);
+    d[@"presentFps"] = @(round(ftRingRate(&gPresRing, now) * 10) / 10);   // how fast the game really presents its main layer
+    d[@"displaySyncOff"] = @(atomic_load(&gSyncOff));
     d[@"framesEncoded"] = @(atomic_load(&gStatEncoded));
     d[@"keyframes"] = @(atomic_load(&gStatKeys));
     d[@"skippedBusy"] = @(atomic_load(&gStatSkipBusy));
@@ -790,6 +846,7 @@ static NSDictionary *ftVideoInfo(void) {
     os_unfair_lock_lock(&gStatLock);
     if (gEncInfo) v[@"encoder"] = gEncInfo;
     if (gSessionColour) v[@"sessionColour"] = gSessionColour;
+    if (gRateInfo) v[@"rateControl"] = gRateInfo;
     os_unfair_lock_unlock(&gStatLock);
     return v;
 }
@@ -820,13 +877,16 @@ static NSNumber *ftNum(id v, double lo, double hi) {
     return (isfinite(d) && d >= lo && d <= hi) ? v : nil;
 }
 
+void ftSetClientWidth(int w) { atomic_store(&gClientW, w); }   // called by Viewport.m with the client's viewport width (px)
+
 static void ftControl(NSDictionary *m) {
     if (![m isKindOfClass:NSDictionary.class]) return;
-    NSNumber *fps = ftNum(m[@"fps"], 1, 120), *br = ftNum(m[@"bitrate"], 100000, 80000000), *mw = ftNum(m[@"maxWidth"], 160, 7680);
+    NSNumber *fps = ftNum(m[@"fps"], 1, 120), *br = ftNum(m[@"bitrate"], 100000, 80000000), *mw = ftNum(m[@"maxWidth"], 0, 7680);
     if (fps) atomic_store(&gFps, fps.intValue);
     if (mw) atomic_store(&gMaxWidth, mw.intValue);
     if (br) atomic_store(&gBitrate, br.intValue);
     if (fps || br) dispatch_async(gEncodeQueue, ^{ ftApplyRates(); });
+    if (fps) ftUpdateDisplaySync();
     if ([m[@"keyframe"] isEqual:@YES]) atomic_store(&gForceKey, true);
     if ([m[@"codec"] isKindOfClass:NSString.class]) {
         NSString *c = [m[@"codec"] lowercaseString];

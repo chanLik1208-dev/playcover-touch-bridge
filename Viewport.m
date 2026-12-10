@@ -27,6 +27,7 @@
 #include <math.h>
 
 extern NSDictionary *ftSizeInfo(void);   // FrameTap.m
+extern void ftSetClientWidth(int w);     // FrameTap.m
 
 #define VP_MIN_PX 200
 #define VP_MAX_PX 8192
@@ -138,6 +139,7 @@ NSDictionary *ptViewportApply(NSDictionary *req) {
     NSInteger w = vpInt(req[@"w"], &ok), h = vpInt(req[@"h"], &ok);
     if (!ok || w < VP_MIN_PX || w > VP_MAX_PX || h < VP_MIN_PX || h > VP_MAX_PX || (double)w / h > VP_MAX_ASPECT || (double)h / w > VP_MAX_ASPECT)
         return @{@"error": @"Invalid viewport"};
+    ftSetClientWidth((int)w);   // FrameTap never encodes wider than the client shows (also when the window is not adapted)
     if (!vpEnabled()) return vpReply((int)w, (int)h, NO, @"disabled (needs PLAYTOUCH_HEADLESS=1 or PLAYTOUCH_ADAPT=1)", NO);
     gVpWantW = (int)w; gVpWantH = (int)h;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime, wait = VP_DEBOUNCE - (now - gVpLastApply);

@@ -35,6 +35,9 @@
 "Disconnect" = "中斷連線";
 "Hide" = "隱藏";
 "Video codec" = "影像編碼";
+"Stream quality" = "串流畫質（fps / 寬度 / 位元率）";
+"Native" = "原生";
+"Auto" = "自動";
 "%d fingers · LAN" = "%d 指 · 區網";
 "Hide keyboard" = "收起鍵盤";
 "Show keyboard" = "顯示鍵盤";

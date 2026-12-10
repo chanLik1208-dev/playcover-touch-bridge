@@ -114,11 +114,11 @@ assert {'active': False} in controls, controls   # last viewer left -> game stop
 host.stream_settings = host.validate_settings({**host.DEFAULT_SETTINGS, 'quality': 50})
 host.apply_settings(host.stream_settings)
 time.sleep(0.2)
-assert {'fps': 60, 'maxWidth': 960, 'bitrate': 5000000, 'codec': 'h264'} in controls, controls
+assert {'fps': 60, 'maxWidth': host.DEFAULT_SETTINGS['width'], 'bitrate': 5000000, 'codec': 'h264'} in controls, controls
 # codec setting: validated, forwarded to FrameTap, persisted; a client that omits it keeps the current codec
 host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'hevc'})
 time.sleep(0.2)
-assert {'fps': 60, 'maxWidth': 960, 'bitrate': 4500000, 'codec': 'hevc'} in controls, controls
+assert {'fps': 60, 'maxWidth': host.DEFAULT_SETTINGS['width'], 'bitrate': 20000000, 'codec': 'hevc'} in controls, controls
 assert json.loads((host.BUILD / 'stream-settings.json').read_text())['codec'] == 'hevc'
 older = {k: v for k, v in host.DEFAULT_SETTINGS.items() if k != 'codec'}
 assert host.apply_settings(older)['codec'] == 'hevc'

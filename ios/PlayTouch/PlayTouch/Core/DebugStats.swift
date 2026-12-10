@@ -112,6 +112,8 @@ struct MacStats: Decodable, Equatable {
     var encoderMs: Ring?
     var captureToSendMs: Ring?
     var encoderFps: Double?
+    var presentFps: Double?       // 遊戲實際 present 主畫面的速率
+    var displaySyncOff: Bool?     // fps > 60 時 Mac 端關掉了 displaySync
     var skippedBusy: Int?
     var droppedBackpressure: Int?
     var framesEncoded: Int?
@@ -222,7 +224,7 @@ enum DebugText {
             "Latency    capture→display median \(f(s.latencyMs.median)) / p95 \(f(s.latencyMs.p95, " ms"))  ESTIMATE ±\(f(s.latencyMs.errorMs, " ms")) (clock sync, RTT/2)",
         ]
         if let m = mac, let e = m.encoderMs, let c = m.captureToSendMs {
-            lines.append("Mac        encode avg \(f(e.avg)) / p95 \(f(e.p95)) ms · capture→send \(f(c.avg)) / \(f(c.p95)) ms · \(f(m.encoderFps)) fps · busy skips \(m.skippedBusy ?? 0) · backpressure drops \(m.droppedBackpressure ?? 0)")
+            lines.append("Mac        encode avg \(f(e.avg)) / p95 \(f(e.p95)) ms · capture→send \(f(c.avg)) / \(f(c.p95)) ms · \(f(m.encoderFps)) fps · game presents \(f(m.presentFps)) fps\(m.displaySyncOff == true ? " (vsync off)" : "") · busy skips \(m.skippedBusy ?? 0) · backpressure drops \(m.droppedBackpressure ?? 0)")
         } else {
             lines.append("Mac        " + (s.codec == "jpeg" ? "no encoder stats in minimal mode" : "waiting for stats…"))
         }

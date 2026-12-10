@@ -50,6 +50,7 @@ final class VideoView: UIView {
 final class TouchSurface: UIView {
     weak var session: PlaySession?
     var contentRect: () -> CGRect = { .zero }
+    var onTouchDown: (() -> Void)?   // 任何觸控開始（用來收起浮動面板）；觸控照樣送給遊戲
     private var fingers = FingerTable<ObjectIdentifier>()
 
     override init(frame: CGRect) {
@@ -66,6 +67,7 @@ final class TouchSurface: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onTouchDown?()
         guard let session, session.acceptsTouches else { return }
         let rect = contentRect()
         for t in touches {

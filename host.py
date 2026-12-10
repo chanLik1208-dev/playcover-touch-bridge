@@ -52,7 +52,14 @@ frame_number = 0
 capture_error = ''
 children = []
 CODECS = ('h264', 'hevc')   # full mode only; minimal (JPEG) ignores it
-DEFAULT_SETTINGS = {'fps': 60, 'width': 960, 'quality': 45, 'showTouches': True, 'codec': 'h264'}
+# width 0 = "native" (full mode: the client's viewport width, capped by the game's drawable); bitrate in Mbit/s, 0 = automatic (full mode only).
+# Full mode defaults to 2560 (FrameTap also caps at the client's width and the drawable); minimal (JPEG) keeps 960.
+WIDTHS = (0, 640, 960, 1280, 1600, 1920, 2560)
+BITRATES = (0, 5, 10, 20, 30, 50)
+FPS_CHOICES = (30, 45, 60, 120)
+JPEG_WIDTHS, JPEG_FPS = (640, 960, 1280, 1600), (30, 45, 60)   # what the ScreenCaptureKit helper (Capture.swift) accepts
+DEFAULT_QUALITY = 45
+DEFAULT_SETTINGS = {'fps': 60, 'width': 2560 if FULL else 960, 'quality': DEFAULT_QUALITY, 'showTouches': True, 'codec': 'h264', 'bitrate': 0}
 stream_settings = DEFAULT_SETTINGS.copy()
 applied_settings = {}
 settings_lock = threading.Lock()
@@ -69,16 +76,16 @@ KEEPALIVE = struct.pack('!IBQ', 9, 3, 0)   # packet type 3: sent to idle viewers
 
 
 def validate_settings(value):
-    if isinstance(value, dict) and 'codec' not in value:
-        value = {**value, 'codec': DEFAULT_SETTINGS['codec']}   # older clients / the JPEG capture helper do not know the codec
+    if isinstance(value, dict):   # older clients / the JPEG capture helper do not know the codec or the bitrate
+        value = {**{k: DEFAULT_SETTINGS[k] for k in ('codec', 'bitrate') if k not in value}, **value}
     if not isinstance(value, dict) or set(value) != set(DEFAULT_SETTINGS):
         raise ValueError('Incomplete stream settings')
     if value['codec'] not in CODECS:
         raise ValueError('Codec must be h264 or hevc')
-    if any(type(value[key]) is not int for key in ('fps', 'width', 'quality')) or type(value['showTouches']) is not bool:
+    if any(type(value[key]) is not int for key in ('fps', 'width', 'quality', 'bitrate')) or type(value['showTouches']) is not bool:
         raise ValueError('Invalid setting types')
-    if value['fps'] not in (30, 45, 60) or value['width'] not in (640, 960, 1280, 1600) or not 20 <= value['quality'] <= 90:
-        raise ValueError('FPS, resolution, or quality outside the available choices')
+    if value['fps'] not in FPS_CHOICES or value['width'] not in WIDTHS or value['bitrate'] not in BITRATES or not 20 <= value['quality'] <= 90:
+        raise ValueError('FPS, resolution, bitrate, or quality outside the available choices')
     return value.copy()
 
 
@@ -104,8 +111,14 @@ def show_contacts(status):
 
 
 def native_params(settings):
-    # Full mode: fps -> encoder fps cap, width -> max output width, quality (20-90) -> bitrate 2-9 Mbit/s, codec -> h264|hevc.
-    return {'fps': settings['fps'], 'maxWidth': settings['width'], 'bitrate': settings['quality'] * 100000, 'codec': settings['codec']}
+    # Full mode: fps -> encoder fps cap, width -> max output width (0 = client's width), bitrate (Mbit/s) -> encoder bitrate, codec -> h264|hevc.
+    # bitrate 0 = automatic: 20 Mbit/s HEVC, 25 Mbit/s H.264. Legacy clients only know quality (20-90 -> 2-9 Mbit/s): honoured when they moved it off the default.
+    bitrate = settings['bitrate'] * 1_000_000
+    if not bitrate and settings['quality'] != DEFAULT_QUALITY:
+        bitrate = settings['quality'] * 100_000
+    if not bitrate:
+        bitrate = 20_000_000 if settings['codec'] == 'hevc' else 25_000_000
+    return {'fps': settings['fps'], 'maxWidth': settings['width'], 'bitrate': bitrate, 'codec': settings['codec']}
 
 
 def save_settings(wanted):
@@ -125,8 +138,10 @@ def apply_settings(value):
             stream_settings = applied_settings = wanted
             save_settings(wanted)
         return wanted
+    if wanted['fps'] not in JPEG_FPS or wanted['width'] not in JPEG_WIDTHS:
+        raise ValueError('This FPS or resolution needs full mode (PLAYTOUCH_INJECT=full)')
     with settings_lock:
-        expected = {**wanted, 'codec': DEFAULT_SETTINGS['codec']}   # the capture helper only knows the JPEG settings
+        expected = {**wanted, 'codec': DEFAULT_SETTINGS['codec'], 'bitrate': 0}   # the capture helper only knows the JPEG settings
         send_capture({'type': 'settings', 'settings': expected})
         with frames:
             if not frames.wait_for(lambda: applied_settings == expected or bool(capture_error), timeout=6) or applied_settings != expected:

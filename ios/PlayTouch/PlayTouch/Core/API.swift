@@ -6,9 +6,10 @@ struct StreamSettings: Codable, Equatable {
     var quality: Int
     var showTouches: Bool
     var codec: String   // "h264" | "hevc"（舊 host 沒有這個欄位時當作 h264）
+    var bitrate: Int    // Mbit/s；0 = 自動（HEVC 20、H.264 25）。舊 host 沒有這個欄位時當作 0
 
-    init(fps: Int, width: Int, quality: Int, showTouches: Bool, codec: String = "h264") {
-        self.fps = fps; self.width = width; self.quality = quality; self.showTouches = showTouches; self.codec = codec
+    init(fps: Int, width: Int, quality: Int, showTouches: Bool, codec: String = "h264", bitrate: Int = 0) {
+        self.fps = fps; self.width = width; self.quality = quality; self.showTouches = showTouches; self.codec = codec; self.bitrate = bitrate
     }
 
     init(from decoder: Decoder) throws {
@@ -18,6 +19,7 @@ struct StreamSettings: Codable, Equatable {
         quality = try c.decode(Int.self, forKey: .quality)
         showTouches = try c.decode(Bool.self, forKey: .showTouches)
         codec = (try? c.decode(String.self, forKey: .codec)) ?? "h264"
+        bitrate = (try? c.decode(Int.self, forKey: .bitrate)) ?? 0
     }
 }
 

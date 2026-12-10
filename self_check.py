@@ -15,7 +15,7 @@ except EOFError:
 else:
     raise AssertionError('A truncated capture frame must fail')
 
-for change in ({'fps': True}, {'fps': 0}, {'fps': 120}, {'width': 1}, {'quality': 100}, {'showTouches': 1}, {'unexpected': 1}):
+for change in ({'fps': True}, {'fps': 0}, {'fps': 90}, {'width': 1}, {'bitrate': 7}, {'quality': 100}, {'showTouches': 1}, {'unexpected': 1}):
     try:
         validate_settings({**DEFAULT_SETTINGS, **change})
     except ValueError:

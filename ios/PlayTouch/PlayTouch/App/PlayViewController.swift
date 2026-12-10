@@ -25,6 +25,18 @@ final class PlayViewController: UIViewController {
     private let debugButton = UIButton(type: .system)
     private var debugTimer: Timer?
     private static let debugKey = "playtouch.debug"
+    // 串流畫質：fps / 寬度 / 位元率三個選單（full 模式）
+    private let fpsButton = UIButton(type: .system), widthButton = UIButton(type: .system), bitrateButton = UIButton(type: .system)
+    private static let fpsChoices = [30, 60, 120]
+    private static let widthChoices = [0, 960, 1280, 1600, 1920, 2560]   // 0 = 原生（手機螢幕寬度）
+    private static let bitrateChoices = [0, 5, 10, 20, 30, 50]          // Mbit/s，0 = 自動
+    private var settingStream = false
+    // 浮動面板 / 除錯行可拖動，位置記在 UserDefaults
+    private static let panelPosKey = "playtouch.panelPos", debugPosKey = "playtouch.debugPos"
+    private var panelOrigin: CGPoint?       // 面板左上角（view 座標）；nil = 預設（把手右邊）
+    private var debugInset: CGPoint?        // 除錯行：x = 距右邊、y = 距上邊；nil = 預設
+    private var panelLeading: NSLayoutConstraint!, panelTop: NSLayoutConstraint!
+    private var debugTrailing: NSLayoutConstraint!, debugTop: NSLayoutConstraint!
 
     init(link: Link, pins: PinStore, daemon: DaemonAPI? = nil) {
         self.daemon = daemon
@@ -48,6 +60,7 @@ final class PlayViewController: UIViewController {
         surface.frame = view.bounds
         surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         surface.session = session
+        surface.onTouchDown = { [weak self] in self?.collapsePanel() }   // 點面板外面 = 收起面板
         surface.contentRect = { [weak self] in self?.video.contentRect ?? .zero }
         view.addSubview(surface)
         session.viewMetrics = { [weak self] in
@@ -65,6 +78,8 @@ final class PlayViewController: UIViewController {
         super.viewDidLayoutSubviews()
         let scale = view.window?.screen.scale ?? view.traitCollection.displayScale
         session.setViewport(Viewport.pixels(size: view.bounds.size, scale: scale))
+        if panelLeading != nil { applyPanelOrigin() }
+        if debugTrailing != nil { applyDebugInset() }
     }
 
     // MARK: 遠端鍵盤：遊戲的文字框取得焦點時自動叫出 iPhone 鍵盤（覆蓋在畫面上，預覽列在鍵盤上方）
@@ -110,6 +125,7 @@ final class PlayViewController: UIViewController {
             guard let self else { return }
             video.showImages(mode == .minimal)
             codecControl.isEnabled = mode == .full && !settingCodec
+            [fpsButton, widthButton, bitrateButton].forEach { $0.isEnabled = mode == .full && !self.settingStream }
             codecCaption.alpha = mode == .full ? 1 : 0.4
             if mode == .full { Task { await self.syncCodec() } }
         }
@@ -153,14 +169,34 @@ final class PlayViewController: UIViewController {
         codecControl.addAction(UIAction { [weak self] _ in self?.codecChanged() }, for: .valueChanged)
         if !VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { codecControl.setEnabled(false, forSegmentAt: 1) }
 
-        func button(_ title: String, destructive: Bool = false, _ action: @escaping () -> Void) -> UIButton {
+        let streamCaption = UILabel()
+        streamCaption.text = NSLocalizedString("Stream quality", comment: "")
+        streamCaption.font = .systemFont(ofSize: 11)
+        streamCaption.textColor = .lightGray
+        for b in [fpsButton, widthButton, bitrateButton] {
+            var c = UIButton.Configuration.tinted()
+            c.buttonSize = .small
+            c.baseForegroundColor = .white
+            c.baseBackgroundColor = .white
+            c.titleLineBreakMode = .byTruncatingTail
+            b.configuration = c
+            b.showsMenuAsPrimaryAction = true
+            b.isEnabled = false
+        }
+        let streamRow = UIStackView(arrangedSubviews: [fpsButton, widthButton, bitrateButton])
+        streamRow.axis = .horizontal
+        streamRow.spacing = 4
+        streamRow.distribution = .fillEqually
+        refreshStreamMenus(nil)
+
+        func button(_ title: String, destructive: Bool = false, _ action: @escaping () -> Void) -> UIButton {   // 做完事就收起面板
             var c = UIButton.Configuration.tinted()
             c.title = title
             c.baseForegroundColor = destructive ? .systemRed : .white
             c.baseBackgroundColor = destructive ? .systemRed : .white
             c.buttonSize = .small
             let b = UIButton(configuration: c)
-            b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            b.addAction(UIAction { [weak self] _ in action(); self?.collapsePanel() }, for: .touchUpInside)
             return b
         }
         var rows: [UIView] = [
@@ -169,6 +205,7 @@ final class PlayViewController: UIViewController {
             button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
             debugButton,
             codecCaption, codecControl,
+            streamCaption, streamRow,
         ]
         if daemon != nil {   // 從遊戲庫進來：回遊戲庫（遊戲繼續跑）或結束遊戲
             rows.append(button(NSLocalizedString("Back to game library", comment: "")) { [weak self] in self?.leave(nil) })
@@ -183,12 +220,16 @@ final class PlayViewController: UIViewController {
         stack.alignment = .fill
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(stack)
+        panelLeading = panel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 60)
+        panelTop = panel.topAnchor.constraint(equalTo: view.topAnchor, constant: 6)
+        if let a = UserDefaults.standard.array(forKey: Self.panelPosKey) as? [Double], a.count == 2 { panelOrigin = CGPoint(x: a[0], y: a[1]) }
+        let panelPan = UIPanGestureRecognizer(target: self, action: #selector(panelPanned(_:)))
+        panel.addGestureRecognizer(panelPan)   // 在面板任何地方拖都能移動（按鈕上一開始拖就會取消按鈕）
         NSLayoutConstraint.activate([
             handle.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
             handle.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
             handle.widthAnchor.constraint(equalToConstant: 44), handle.heightAnchor.constraint(equalToConstant: 32),
-            panel.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 8),
-            panel.topAnchor.constraint(equalTo: handle.topAnchor),
+            panelLeading, panelTop,
             stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 12),
             stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -12),
             stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 12),
@@ -200,10 +241,13 @@ final class PlayViewController: UIViewController {
     private func buildDebugOverlay() {
         debugOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(debugOverlay)
+        debugTrailing = debugOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8)
+        debugTop = debugOverlay.topAnchor.constraint(equalTo: view.topAnchor, constant: 6)
+        if let a = UserDefaults.standard.array(forKey: Self.debugPosKey) as? [Double], a.count == 2 { debugInset = CGPoint(x: a[0], y: a[1]) }
+        debugOverlay.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(debugPanned(_:))))
         NSLayoutConstraint.activate([
-            debugOverlay.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
-            debugOverlay.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            debugOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 120),
+            debugTrailing, debugTop,
+            debugOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
         ])
         var cfg = UIButton.Configuration.tinted()
         cfg.buttonSize = .small
@@ -239,13 +283,103 @@ final class PlayViewController: UIViewController {
     private func togglePanel() {
         panel.isHidden.toggle()
         handle.alpha = panel.isHidden ? 0.35 : 0.9
-        if !panel.isHidden { Task { await syncCodec() } }
+        if !panel.isHidden {
+            view.layoutIfNeeded()
+            applyPanelOrigin()
+            Task { await syncCodec() }
+        }
+    }
+
+    /// 收回成小小的「•••」。
+    private func collapsePanel() {
+        guard !panel.isHidden else { return }
+        panel.isHidden = true
+        handle.alpha = 0.35
+    }
+
+    // MARK: 拖動（面板 / 除錯行），位置限制在畫面內並記住
+    private func applyPanelOrigin() {
+        let size = panel.bounds.size
+        let o = panelOrigin ?? CGPoint(x: view.safeAreaInsets.left + 8 + 44 + 8, y: view.safeAreaInsets.top + 6)
+        let x = max(0, min(o.x, view.bounds.width - size.width)), y = max(0, min(o.y, view.bounds.height - size.height))
+        if panelLeading.constant != x { panelLeading.constant = x }
+        if panelTop.constant != y { panelTop.constant = y }
+    }
+
+    @objc private func panelPanned(_ g: UIPanGestureRecognizer) {
+        if g.state == .began { panelOrigin = panel.frame.origin }
+        guard var o = panelOrigin else { return }
+        let t = g.translation(in: view)
+        o = CGPoint(x: panel.frame.origin.x + t.x, y: panel.frame.origin.y + t.y)
+        g.setTranslation(.zero, in: view)
+        panelOrigin = o
+        applyPanelOrigin()
+        view.layoutIfNeeded()
+        panelOrigin = panel.frame.origin   // 夾在畫面內之後的位置
+        if g.state == .ended || g.state == .cancelled, let p = panelOrigin {
+            UserDefaults.standard.set([Double(p.x), Double(p.y)], forKey: Self.panelPosKey)
+        }
+    }
+
+    private func applyDebugInset() {
+        let size = debugOverlay.bounds.size
+        let i = debugInset ?? CGPoint(x: view.safeAreaInsets.right + 8, y: view.safeAreaInsets.top + 6)
+        let r = max(0, min(i.x, view.bounds.width - size.width)), t = max(0, min(i.y, view.bounds.height - size.height))
+        if debugTrailing.constant != -r { debugTrailing.constant = -r }
+        if debugTop.constant != t { debugTop.constant = t }
+    }
+
+    @objc private func debugPanned(_ g: UIPanGestureRecognizer) {
+        let f = debugOverlay.frame
+        let t = g.translation(in: view)
+        g.setTranslation(.zero, in: view)
+        debugInset = CGPoint(x: view.bounds.width - f.maxX - t.x, y: f.minY + t.y)
+        applyDebugInset()
+        view.layoutIfNeeded()
+        let n = debugOverlay.frame
+        debugInset = CGPoint(x: view.bounds.width - n.maxX, y: n.minY)
+        if g.state == .ended || g.state == .cancelled, let p = debugInset {
+            UserDefaults.standard.set([Double(p.x), Double(p.y)], forKey: Self.debugPosKey)
+        }
+    }
+
+    // MARK: 串流畫質（fps / 寬度 / 位元率）
+    private func refreshStreamMenus(_ s: StreamSettings?) {
+        func title(_ v: Int, _ unit: String, zero: String) -> String { v == 0 ? zero : "\(v) \(unit)" }
+        let native = NSLocalizedString("Native", comment: ""), auto = NSLocalizedString("Auto", comment: "")
+        let fps = s?.fps ?? 60, width = s?.width ?? 0, bitrate = s?.bitrate ?? 0
+        func menu(_ button: UIButton, _ current: Int, _ choices: [Int], _ unit: String, zero: String, _ set: @escaping (inout StreamSettings, Int) -> Void) {
+            button.configuration?.title = title(current, unit, zero: zero)
+            button.menu = UIMenu(children: choices.map { v in
+                UIAction(title: title(v, unit, zero: zero), state: v == current ? .on : .off) { [weak self] _ in self?.changeStream { set(&$0, v) } }
+            })
+        }
+        menu(fpsButton, fps, Self.fpsChoices, "fps", zero: "-") { $0.fps = $1 }
+        menu(widthButton, width, Self.widthChoices, "px", zero: native) { $0.width = $1 }
+        menu(bitrateButton, bitrate, Self.bitrateChoices, "Mbps", zero: auto) { $0.bitrate = $1 }
+    }
+
+    private func changeStream(_ edit: (inout StreamSettings) -> Void) {
+        guard var s = session.settings else { return }
+        let before = s
+        edit(&s)
+        guard s != before else { return }
+        settingStream = true
+        [fpsButton, widthButton, bitrateButton].forEach { $0.isEnabled = false }
+        Task {
+            do { try await session.apply(s) } catch { statusLabel.text = error.localizedDescription }
+            settingStream = false
+            refreshStreamMenus(session.settings)
+            [fpsButton, widthButton, bitrateButton].forEach { $0.isEnabled = session.mode == .full }
+            collapsePanel()
+        }
     }
 
     // MARK: codec
     private func syncCodec() async {
         guard let s = try? await session.refreshSettings() else { return }
         codecControl.selectedSegmentIndex = s.codec == "hevc" ? 1 : 0
+        refreshStreamMenus(s)
     }
 
     private func codecChanged() {
@@ -264,6 +398,7 @@ final class PlayViewController: UIViewController {
             }
             settingCodec = false
             codecControl.isEnabled = session.mode == .full
+            collapsePanel()
         }
     }
 
