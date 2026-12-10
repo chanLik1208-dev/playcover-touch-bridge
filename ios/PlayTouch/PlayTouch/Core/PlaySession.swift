@@ -22,6 +22,7 @@ final class PlaySession {
     var onConnected: (() -> Void)?                 // 第一次成功連上（可用來存進 Keychain）
     var onFatal: ((String) -> Void)?               // 不可重試的錯誤（憑證變了、token 被拒）
     var onKeyboard: ((KeyboardState) -> Void)?     // 每次狀態輪詢都會呼叫（遊戲的文字框是否取得焦點、鍵盤種類）
+    var onHaptics: (([HapticEvent]) -> Void)?      // 遊戲的震動（從任何 /input 回覆撿出來，按到達順序）
     var onClearFingers: (() -> Void)?              // 本地觸控被清掉時（讓 view 同步清掉自己的手指表）
     var onImage: ((CGImage) -> Void)?              // minimal
     nonisolated(unsafe) var onSample: ((CMSampleBuffer) -> Void)?   // full；在串流 queue 上呼叫
@@ -50,6 +51,15 @@ final class PlaySession {
     var viewMetrics: () -> (view: CGSize, scale: CGFloat, content: CGRect) = { (.zero, 1, .zero) }   // 由畫面層提供（點）
     private let debugID = "ios-" + String(UUID().uuidString.prefix(6)).lowercased()
 
+    // 手把（iPhone 接的控制器 -> 遊戲）與震動（遊戲 -> iPhone）
+    private(set) var padName: String?                   // iPhone 上的手把名稱；nil = 沒有
+    private(set) var hostPads = 0                       // 遊戲端目前的虛擬手把數
+    private(set) var hapticsReceived = 0                // 從遊戲收到的震動事件數
+    private(set) var hapticsHooks = 0                   // 遊戲端已掛上的觸覺 hook 數
+    private var padState: PadState?
+    private var padDirty = false
+    private var padSending = false
+    private var padGate = PadGate()
     private var textQueue: [TextOp] = []
     private var textSending = false
     private(set) var textSettledAt = Date.distantPast   // 最後一個文字操作送完的時間
@@ -152,6 +162,7 @@ final class PlaySession {
         while !Task.isCancelled {
             do {
                 let s = try await api.input(active.isEmpty ? "status" : "keepalive")
+                ingest(s)
                 if s.windowReady != true { throw APIError.http(0, NSLocalizedString("Open the game window on the Mac", comment: "")) }
                 if mode == .minimal, let w = s.width, let h = s.height, h > 0 { onAspect?(w / h) }
                 connected = true
@@ -302,6 +313,66 @@ final class PlaySession {
     /// 還有文字操作在路上（這時候不要用 host 回報的文字覆蓋本地文字）
     var hasPendingText: Bool { textSending || !textQueue.isEmpty }
 
+    // MARK: 手把與震動
+    /// 是否播放遊戲的震動（UI 層的「震動」開關）。關掉時請求不帶 hap，Mac 端不會為這支手機掛 hook 或排隊。
+    var hapticsEnabled: Bool {
+        get { api.wantsHaptics }
+        set { api.wantsHaptics = newValue }
+    }
+
+    private func ingest(_ s: HostStatus) {
+        if let n = s.pads { hostPads = n }
+        if let n = s.hapHooks { hapticsHooks = n }
+        if let events = s.haptics, !events.isEmpty {
+            hapticsReceived += events.count
+            if hapticsEnabled { onHaptics?(events) }
+        }
+    }
+
+    /// 手把狀態改變（nil = 拔掉）。只記下最新值，由 flushPad 在每個畫面送出（合併，最高約 120 次 / 秒）。
+    func setPad(_ state: PadState?, name: String?) {
+        let normalized = state?.normalized()
+        if normalized == padState, name == padName { return }
+        padState = normalized
+        padName = state == nil ? nil : name
+        padDirty = true
+    }
+
+    /// 由 CADisplayLink 呼叫：有變動就送；沒變動則每秒送一次 keepalive；上一個請求還沒回來就等。
+    func flushPad() {
+        guard !padSending, connected else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if padDirty, padState == nil, !padGate.hostKnowsConnected { padDirty = false; return }   // 從來沒送過的手把不用通知拔掉
+        guard padDirty || padGate.due(padState, now: now) else { return }
+        padDirty = false
+        let state = padState, name = padName
+        padSending = true
+        padGate.sent(state, now: now)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                self.ingest(try await self.api.pad(id: 0, state.map { PadWire($0, name: name) } ?? .disconnect))
+            } catch {
+                if !self.handle(error) {
+                    self.padGate.failed()
+                    if state != nil { self.padDirty = true }
+                }
+            }
+            self.padSending = false
+        }
+    }
+
+    /// 除錯浮層 / 面板用的一行：手把名稱 + 連線狀態 + 震動計數
+    func padSummary() -> String {
+        let pad: String
+        if let name = padName {
+            pad = String(format: NSLocalizedString("Controller: %@ (%@)", comment: ""), name, hostPads > 0 ? NSLocalizedString("connected to game", comment: "") : NSLocalizedString("connected", comment: ""))
+        } else {
+            pad = NSLocalizedString("Controller: none", comment: "")
+        }
+        return pad + " · " + String(format: NSLocalizedString("Haptics: %d", comment: ""), hapticsReceived)
+    }
+
     // MARK: 觸控
     /// 新手指可否被接受（尚未連上時 index.html 一樣忽略）
     var acceptsTouches: Bool { connected }
@@ -325,7 +396,7 @@ final class PlaySession {
                 while !self.queue.isEmpty {
                     let batch = self.queue.take()
                     let t0 = nowMicros()
-                    try await self.api.input("touch", events: batch)
+                    self.ingest(try await self.api.input("touch", events: batch))
                     self.debug.addTouchRTT(ms: (nowMicros() - t0) / 1000)
                 }
                 self.connected = true

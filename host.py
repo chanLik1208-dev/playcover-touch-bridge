@@ -171,6 +171,38 @@ def validate_text(req):
     return {'op': 'text', 'insert': insert, 'backspace': backspace, 'submit': submit}
 
 
+PAD_SLOTS, PAD_BITS = 4, 15   # controller ids 0..3; button bitmask (A B X Y L1 R1 L3 R3 menu options home up down left right)
+
+
+def _pad_number(value, low, high):
+    if type(value) not in (int, float) or value != value or not low <= value <= high:   # bool is rejected, NaN fails the comparison
+        raise ValueError('Pad value out of range')
+    return round(float(value), 4)
+
+
+def validate_pad(req):
+    """{"op":"pad","id":0,"state":{"c":0}} | {"c":1,"nm":str,"b":bits,"lt","rt":0..1,"lx","ly","rx","ry":-1..1}; forwarded as a new dict."""
+    pad_id, state = req.get('id', 0), req.get('state')
+    if type(pad_id) is not int or not 0 <= pad_id < PAD_SLOTS or not isinstance(state, dict) or len(state) > 12:
+        raise ValueError('Invalid pad request')
+    if state.get('c', 1) in (0, False) and 'c' in state:
+        return {'op': 'pad', 'id': pad_id, 'state': {'c': 0}}
+    bits = state.get('b', 0)
+    if type(bits) is not int or not 0 <= bits < (1 << PAD_BITS):
+        raise ValueError('Pad buttons out of range')
+    out = {'c': 1, 'b': bits}
+    for key in ('lt', 'rt'):
+        out[key] = _pad_number(state.get(key, 0), 0, 1)
+    for key in ('lx', 'ly', 'rx', 'ry'):
+        out[key] = _pad_number(state.get(key, 0), -1, 1)
+    name = state.get('nm')
+    if name is not None:
+        if not isinstance(name, str) or len(name) > 64:
+            raise ValueError('Pad name too long')
+        out['nm'] = name
+    return {'op': 'pad', 'id': pad_id, 'state': out}
+
+
 VIEWPORT_MIN, VIEWPORT_MAX, VIEWPORT_ASPECT = 200, 8192, 3   # px per side; aspect between 1:3 and 3:1
 
 
@@ -338,7 +370,7 @@ def native(req):
 
 def build_dylib():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-    sources = ['TouchBridge.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
+    sources = ['TouchBridge.m', 'Gamepad.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
     dylib = BUILD / DYLIB_NAME
     newest = max((ROOT / name).stat().st_mtime for name in sources)
     if not dylib.exists() or dylib.stat().st_mtime < newest:
@@ -722,10 +754,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     while len(client_stats) > 8:
                         del client_stats[min(client_stats, key=lambda k: client_stats[k][0])]
                 return self.reply(200, {'ok': True})
-            if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive', 'text', 'viewport'):
+            if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive', 'text', 'viewport', 'pad'):
                 raise ValueError('Invalid operation')
+            hap = req.get('hap') is True   # opt-in: this client plays game haptics (the reply carries "haptics":[{kind,intensity,durationMs}])
             if req['op'] == 'text':
                 req = validate_text(req)
+            if req['op'] == 'pad':
+                req = {**validate_pad(req), 'hap': hap}
+            elif hap or 'hap' in req:
+                req = {**req, 'hap': hap}
             if req['op'] == 'viewport':
                 req = validate_viewport(req)
                 last_viewport[:] = [req['w'], req['h']]

@@ -41,9 +41,13 @@ struct HostStatus: Decodable {
     var notice: String?            // host 的提示（例如改用 120Hz 虛擬螢幕）；noticeId 變了才是新的一則
     var noticeEn: String?
     var noticeId: Int?
+    var haptics: [HapticEvent]?    // 遊戲在上次回覆之後發出的震動（只有請求帶 hap:true 才會有）
+    var pads: Int?                 // 遊戲那邊目前有幾支虛擬手把
+    var hapTotal: Int?             // 遊戲端累計記錄到的震動數
+    var hapHooks: Int?             // 已掛上的觸覺 hook 數
 
     init() {}
-    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard, window, drawable, encoded, notice, noticeEn, noticeId }
+    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard, window, drawable, encoded, notice, noticeEn, noticeId, haptics, pads, hapTotal, hapHooks }
     // host 的 windowReady 是數字（0/1），也可能是布林；兩種都要收，否則整個回覆解析失敗、觸控永遠不送
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
@@ -59,6 +63,10 @@ struct HostStatus: Decodable {
         notice = try? c.decode(String.self, forKey: .notice)
         noticeEn = try? c.decode(String.self, forKey: .noticeEn)
         noticeId = try? c.decode(Int.self, forKey: .noticeId)
+        haptics = try? c.decode([HapticEvent].self, forKey: .haptics)
+        pads = try? c.decode(Int.self, forKey: .pads)
+        hapTotal = try? c.decode(Int.self, forKey: .hapTotal)
+        hapHooks = try? c.decode(Int.self, forKey: .hapHooks)
     }
 }
 
@@ -101,6 +109,8 @@ final class PlayTouchAPI {
     let link: Link
     private let delegate: PinningDelegate
     private let session: URLSession
+    /// 這支手機要不要播遊戲的震動：true 時 /input 請求帶 hap:true，host 才會附上 haptics（也才會在 Mac 端掛觸覺 hook）。
+    nonisolated(unsafe) var wantsHaptics = false
 
     init(link: Link, pins: PinStore) {
         self.link = link
@@ -166,8 +176,17 @@ final class PlayTouchAPI {
     /// POST /input。op 為 touch / reset / status / keepalive。
     @discardableResult
     func input(_ op: String, events: [TouchEvent]? = nil) async throws -> HostStatus {
-        struct Body: Encodable { var op: String; var events: [TouchEvent]? }
-        let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(Body(op: op, events: events))))
+        struct Body: Encodable { var op: String; var events: [TouchEvent]?; var hap: Bool? }
+        let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(Body(op: op, events: events, hap: wantsHaptics ? true : nil))))
+        try check(data, http)
+        return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
+    }
+
+    /// POST /input，op = pad：iPhone 上的手把狀態（c = 0 為中斷）。回覆和其他 input 一樣可能帶 haptics。
+    @discardableResult
+    func pad(id: Int, _ state: PadWire) async throws -> HostStatus {
+        struct Body: Encodable { var op = "pad"; var id: Int; var state: PadWire; var hap: Bool? }
+        let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(Body(id: id, state: state, hap: wantsHaptics ? true : nil)), timeout: 3))
         try check(data, http)
         return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
     }

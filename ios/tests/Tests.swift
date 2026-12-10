@@ -661,6 +661,29 @@ func liveDaemon(_ urlText: String) async {
     api.invalidate()
 }
 
+// MARK: - gamepad
+
+func padTests() {
+    var s = PadState()
+    s.set(.a, true); s.set(.right, true); s.lt = 0.4; s.lx = -1.5; s.ry = 0.002
+    let n = s.normalized()
+    check(n.buttons == (1 << 0 | 1 << 14) && n.lx == -1 && n.ry == 0 && n.lt == 0.4, "PadState.normalized clamps axes, drops stick noise, keeps buttons")
+    var gate = PadGate()
+    check(gate.due(n, now: 0), "first state is due")
+    gate.sent(n, now: 0)
+    check(!gate.due(n, now: 0.5) && gate.due(n, now: 1.0), "unchanged state waits for the 1 s keepalive")
+    var m = n; m.set(.b, true)
+    check(gate.due(m, now: 0.1), "a changed state is due at once")
+    check(!gate.due(nil, now: 5) == false, "after a connect, nil (unplugged) is due")
+    gate.sent(nil, now: 5)
+    check(!gate.due(nil, now: 9), "nothing to send when there never was or no longer is a pad")
+    let json = String(data: try! JSONEncoder().encode(PadWire(n, name: "Test Pad")), encoding: .utf8)!
+    check(json.contains("\"c\":1") && json.contains("\"b\":16385") && json.contains("\"nm\":\"Test Pad\"") && !json.contains("rx\":null"), "PadWire encodes compact keys")
+    check(String(data: try! JSONEncoder().encode(PadWire.disconnect), encoding: .utf8) == "{\"c\":0}", "PadWire.disconnect is {c:0}")
+    let status = try? JSONDecoder().decode(HostStatus.self, from: Data(#"{"windowReady":1,"pads":1,"hapTotal":3,"haptics":[{"kind":"impact","intensity":0.6,"durationMs":30}]}"#.utf8))
+    check(status?.haptics == [HapticEvent(kind: "impact", intensity: 0.6, durationMs: 30)] && status?.pads == 1, "HostStatus decodes haptics and pads")
+}
+
 // MARK: - main
 
 @main
@@ -682,6 +705,7 @@ struct Main {
             print("wrote \(args[2])")
         } else {
             unitTests()
+            padTests()
             _ = codecTests()
         }
         print(failures == 0 ? "RESULT: PASS" : "RESULT: FAIL (\(failures))")

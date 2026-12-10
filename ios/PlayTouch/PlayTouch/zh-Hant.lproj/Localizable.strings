@@ -88,3 +88,12 @@
 "End the game on the Mac?" = "要結束 Mac 上的遊戲嗎？";
 "The game is closed on the Mac and unsaved progress may be lost." = "Mac 上的遊戲會被關閉，尚未儲存的進度可能會遺失。";
 "Ending the game…" = "正在結束遊戲…";
+
+/* 手把與震動 */
+"Vibration: on" = "震動：開";
+"Vibration: off" = "震動：關";
+"Controller: %@ (%@)" = "手把：%@（%@）";
+"Controller: none" = "手把：無";
+"connected" = "已連接手機";
+"connected to game" = "已連到遊戲";
+"Haptics: %d" = "震動事件：%d";

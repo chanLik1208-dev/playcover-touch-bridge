@@ -11,7 +11,16 @@
 // (like a Resizable PlayCover game), the scene allows any size from 200x150 up, and stdin takes "dump-window" (prints the UIWindow bounds,
 // the layer's drawableSize, the scale and the number of frames drawn at the current drawable size) and "quit".
 // A stand-in PTFakeMetaTouch class answers TouchBridge's "is the PlayTools touch API there" check (a real game has the real one).
+//
+// PROBE_GAMEPAD=1 (tests/run_gamepad_catalyst_test.sh): behaves like a game that watches GCController connect / disconnect and polls
+// +[GCController controllers] / +current (looked up by name; built with -DPROBE_GC it also links GameController, like a game that does).
+// stdin: "gp" (prints controllers count, current, connect/disconnect counts, a few element values of the first controller),
+// "haptic" (UIImpactFeedbackGenerator medium + light(0.7) + UINotificationFeedbackGenerator success + UISelectionFeedbackGenerator) and "quit".
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
+#ifdef PROBE_GC
+#import <GameController/GameController.h>
+#endif
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdatomic.h>
@@ -25,6 +34,7 @@ static _Atomic long gFrames, gCalls;
 static UITextField *gPlain, *gSecure;
 static int gPlainReturns, gPlainExit, gPlainPrimary, gSecureReturns;
 static double gSeconds = 8;
+static int gGpConnects, gGpDisconnects;
 
 @interface ProbeView : UIView @end
 @implementation ProbeView
@@ -117,6 +127,10 @@ static UIWindow *gWindow;
             printf("[probe] %s\n", [[n.name stringByReplacingOccurrencesOfString:@"Notification" withString:@""] UTF8String]); fflush(stdout);
         }];
     }
+    if (getenv("PROBE_GAMEPAD")) {
+        [NSNotificationCenter.defaultCenter addObserverForName:@"GCControllerDidConnectNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { gGpConnects++; }];
+        [NSNotificationCenter.defaultCenter addObserverForName:@"GCControllerDidDisconnectNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { gGpDisconnects++; }];
+    }
     __block long lastFrames = 0, lastCalls = 0; __block int second = 0;
     [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
         long f = atomic_load(&gFrames), c = atomic_load(&gCalls);
@@ -148,6 +162,30 @@ static void handleCommand(NSString *line) {
         CAMetalLayer *l = (CAMetalLayer *)gWindow.rootViewController.view.layer;
         printf("[probe] dump-window uiw=%.1f uih=%.1f scale=%.1f drawablew=%.0f drawableh=%.0f\n", gWindow.bounds.size.width, gWindow.bounds.size.height,
                gWindow.screen.scale, l.drawableSize.width, l.drawableSize.height);
+    } else if ([cmd isEqual:@"gp"]) {
+        Class gc = NSClassFromString(@"GCController");
+        NSArray *list = gc ? ((id (*)(id, SEL))objc_msgSend)(gc, NSSelectorFromString(@"controllers")) : nil;
+        id current = gc ? ((id (*)(id, SEL))objc_msgSend)(gc, NSSelectorFromString(@"current")) : nil;
+        id pad = list.firstObject, gp = pad ? ((id (*)(id, SEL))objc_msgSend)(pad, NSSelectorFromString(@"extendedGamepad")) : nil;
+        float a = 0, lx = 0, rt = 0; BOOL aPressed = NO;
+        if (gp) {
+            id ba = ((id (*)(id, SEL))objc_msgSend)(gp, NSSelectorFromString(@"buttonA"));
+            a = ((float (*)(id, SEL))objc_msgSend)(ba, NSSelectorFromString(@"value"));
+            aPressed = ((BOOL (*)(id, SEL))objc_msgSend)(ba, NSSelectorFromString(@"isPressed"));
+            id ls = ((id (*)(id, SEL))objc_msgSend)(gp, NSSelectorFromString(@"leftThumbstick"));
+            id lxa = ((id (*)(id, SEL))objc_msgSend)(ls, NSSelectorFromString(@"xAxis"));
+            lx = ((float (*)(id, SEL))objc_msgSend)(lxa, NSSelectorFromString(@"value"));
+            id rtb = ((id (*)(id, SEL))objc_msgSend)(gp, NSSelectorFromString(@"rightTrigger"));
+            rt = ((float (*)(id, SEL))objc_msgSend)(rtb, NSSelectorFromString(@"value"));
+        }
+        printf("[probe] gp class=%d controllers=%lu current=%d connects=%d disconnects=%d A=%.2f pressed=%d lx=%.2f rt=%.2f\n", gc != nil, (unsigned long)list.count,
+               current != nil, gGpConnects, gGpDisconnects, a, aPressed, lx, rt);
+    } else if ([cmd isEqual:@"haptic"]) {
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurredWithIntensity:0.7];
+        [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [[UISelectionFeedbackGenerator new] selectionChanged];
+        printf("[probe] haptic fired\n");
     } else if ([cmd isEqual:@"quit"]) {
         exit(0);
     }
@@ -166,7 +204,10 @@ static void startCommandReader(void) {
 }
 
 int main(int argc, char **argv) {
-    if (getenv("PROBE_KEYBOARD") || getenv("PROBE_RESIZE")) startCommandReader();
+    if (getenv("PROBE_KEYBOARD") || getenv("PROBE_RESIZE") || getenv("PROBE_GAMEPAD")) startCommandReader();
+#ifdef PROBE_GC
+    if (getenv("PROBE_GAMEPAD")) (void)[GCController class];   // a game that links GameController
+#endif
     if (argc > 1) gSeconds = atof(argv[1]);
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, nil); }
 }

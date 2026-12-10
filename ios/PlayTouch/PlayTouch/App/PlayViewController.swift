@@ -24,6 +24,11 @@ final class PlayViewController: UIViewController {
     private let debugOverlay = DebugOverlay()
     private let debugButton = UIButton(type: .system)
     private var debugTimer: Timer?
+    private let pad = GamepadBridge()                  // iPhone 接的手把 -> 遊戲
+    private let haptics = HapticsPlayer()               // 遊戲的震動 -> 手機 / 手把
+    private let hapticsButton = UIButton(type: .system)
+    private let padLabel = UILabel()
+    private static let hapticsKey = "playtouch.haptics"   // 預設開
     private static let debugKey = "playtouch.debug"
     // 串流畫質：fps / 寬度 / 位元率三個選單（full 模式）
     private let fpsButton = UIButton(type: .system), widthButton = UIButton(type: .system), bitrateButton = UIButton(type: .system)
@@ -162,6 +167,10 @@ final class PlayViewController: UIViewController {
             if mode == .full { Task { await self.syncCodec() } }
         }
         session.onKeyboard = { [weak self] k in self?.keyboard.apply(k) }
+        haptics.controllerEngine = { [weak self] in self?.pad.haptics() }
+        session.onHaptics = { [weak self] events in self?.haptics.play(events) }
+        session.hapticsEnabled = hapticsOn
+        pad.onChange = { [weak self] state, name in self?.session.setPad(state, name: name) }
         session.onClearFingers = { [weak self] in self?.surface.clear() }
         session.onConnected = { [weak self] in self?.onConnected?() }
         session.onFatal = { [weak self] message in self?.leave(message) }
@@ -201,6 +210,20 @@ final class PlayViewController: UIViewController {
         codecControl.addAction(UIAction { [weak self] _ in self?.codecChanged() }, for: .valueChanged)
         if !VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { codecControl.setEnabled(false, forSegmentAt: 1) }
 
+        padLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        padLabel.textColor = .lightGray
+        padLabel.numberOfLines = 2
+        var hapticConfig = UIButton.Configuration.tinted()
+        hapticConfig.buttonSize = .small
+        hapticConfig.baseForegroundColor = .white
+        hapticConfig.baseBackgroundColor = .white
+        hapticsButton.configuration = hapticConfig
+        hapticsButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setHaptics(!self.hapticsOn)
+        }, for: .touchUpInside)
+        setHaptics(hapticsOn)
+
         let streamCaption = UILabel()
         streamCaption.text = NSLocalizedString("Stream quality", comment: "")
         streamCaption.font = .systemFont(ofSize: 11)
@@ -236,6 +259,7 @@ final class PlayViewController: UIViewController {
             button(NSLocalizedString("Release touches", comment: "")) { [weak self] in Task { await self?.session.releaseAll() } },
             button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
             debugButton,
+            hapticsButton, padLabel,
             codecCaption, codecControl,
             streamCaption, streamRow,
         ]
@@ -309,13 +333,23 @@ final class PlayViewController: UIViewController {
     private func refreshDebug() {
         let level = session.debugLevel
         guard level > 0 else { return }
-        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level)
+        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level) + "\n" + session.padSummary()
+    }
+
+    // MARK: 震動（遊戲 -> 手機 / 手把）：預設開，記在 UserDefaults
+    private var hapticsOn: Bool { UserDefaults.standard.object(forKey: Self.hapticsKey) as? Bool ?? true }
+
+    private func setHaptics(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.hapticsKey)
+        session.hapticsEnabled = on
+        hapticsButton.configuration?.title = NSLocalizedString(on ? "Vibration: on" : "Vibration: off", comment: "")
     }
 
     private func togglePanel() {
         panel.isHidden.toggle()
         handle.alpha = panel.isHidden ? 0.35 : 0.9
         if !panel.isHidden {
+            padLabel.text = session.padSummary()
             view.layoutIfNeeded()
             applyPanelOrigin()
             Task { await syncCodec() }
@@ -482,6 +516,7 @@ final class PlayViewController: UIViewController {
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         displayLink = link
+        pad.start()
         let nc = NotificationCenter.default
         observers = [
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -500,13 +535,17 @@ final class PlayViewController: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         UIApplication.shared.isIdleTimerDisabled = false
+        pad.stop()
         displayLink?.invalidate()
         displayLink = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = []
     }
 
-    @objc private func tick() { session.flushTouches() }
+    @objc private func tick() {
+        session.flushTouches()
+        session.flushPad()
+    }
 
     /// 進背景 / 被控制中心蓋住：放開所有觸控、通知 host、停掉串流（Mac 就不再編碼）。
     private func background() {

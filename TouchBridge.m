@@ -8,6 +8,11 @@
 #include <math.h>
 #include <time.h>
 
+extern void ptHapticsEnable(void);                  // Gamepad.m (both builds): arms the lazy haptic hooks
+extern NSArray *ptHapticsDrain(void);               // Gamepad.m: queued game haptics {kind,intensity,durationMs}
+extern NSDictionary *ptPadApply(NSDictionary *req); // Gamepad.m: {"op":"pad","id":0,"state":{...}}
+extern NSDictionary *ptGamepadInfo(void);           // Gamepad.m: pads / hapTotal / hapHooks (empty until used)
+
 // Loaded only for this launch. The installed game and PlayTools stay unchanged.
 static NSMutableDictionary *contacts;
 static NSString *secret;
@@ -186,6 +191,17 @@ static NSDictionary *handle(NSDictionary *req) {
         return @{@"error": @"display needs full mode"};
 #endif
     }
+    // Gamepad / haptics: dormant until a client asks. "hap":true opts a request into haptic delivery (and arms the hooks, lazily, after launch).
+    BOOL wantsHaptics = [req[@"hap"] isKindOfClass:NSNumber.class] && [req[@"hap"] boolValue];
+    if (wantsHaptics) ptHapticsEnable();
+    if ([req[@"op"] isEqual:@"pad"]) {
+        NSMutableDictionary *padReply = [ptPadApply(req) mutableCopy];
+        if (!padReply[@"error"]) {
+            [padReply addEntriesFromDictionary:ptGamepadInfo()];
+            if (wantsHaptics) padReply[@"haptics"] = ptHapticsDrain();
+        }
+        return padReply;
+    }
     Class cls = NSClassFromString(@"PTFakeMetaTouch");
     SEL sel = NSSelectorFromString(@"fakeTouchId:AtPoint:withTouchPhase:inWindow:onView:");
     if (![cls respondsToSelector:sel]) return @{@"error": @"PlayTools touch API unavailable"};
@@ -230,6 +246,8 @@ static NSDictionary *handle(NSDictionary *req) {
     NSMutableArray *points = [NSMutableArray array];
     for (NSNumber *cid in contacts) [points addObject:@{@"id":cid, @"touchId":contacts[cid][@"tid"], @"point":contacts[cid][@"point"]}];
     NSMutableDictionary *reply = [@{@"ok":@YES, @"pid":@(getpid()), @"windowReady":@(w != nil), @"width":@(w.bounds.size.width), @"height":@(w.bounds.size.height), @"active":points, @"keyboard":keyboardInfo()} mutableCopy];
+    [reply addEntriesFromDictionary:ptGamepadInfo()];
+    if (wantsHaptics) reply[@"haptics"] = ptHapticsDrain();
 #ifdef PLAYTOUCH_FULL
     reply[@"deliveredEvents"] = @(delivered);
     reply[@"maxSimultaneousTouches"] = @(maxDelivered);
