@@ -51,7 +51,8 @@ latest_frame = b''
 frame_number = 0
 capture_error = ''
 children = []
-DEFAULT_SETTINGS = {'fps': 60, 'width': 960, 'quality': 45, 'showTouches': True}
+CODECS = ('h264', 'hevc')   # full mode only; minimal (JPEG) ignores it
+DEFAULT_SETTINGS = {'fps': 60, 'width': 960, 'quality': 45, 'showTouches': True, 'codec': 'h264'}
 stream_settings = DEFAULT_SETTINGS.copy()
 applied_settings = {}
 settings_lock = threading.Lock()
@@ -65,8 +66,12 @@ KEEPALIVE = struct.pack('!IBQ', 9, 3, 0)   # packet type 3: sent to idle viewers
 
 
 def validate_settings(value):
+    if isinstance(value, dict) and 'codec' not in value:
+        value = {**value, 'codec': DEFAULT_SETTINGS['codec']}   # older clients / the JPEG capture helper do not know the codec
     if not isinstance(value, dict) or set(value) != set(DEFAULT_SETTINGS):
         raise ValueError('Incomplete stream settings')
+    if value['codec'] not in CODECS:
+        raise ValueError('Codec must be h264 or hevc')
     if any(type(value[key]) is not int for key in ('fps', 'width', 'quality')) or type(value['showTouches']) is not bool:
         raise ValueError('Invalid setting types')
     if value['fps'] not in (30, 45, 60) or value['width'] not in (640, 960, 1280, 1600) or not 20 <= value['quality'] <= 90:
@@ -96,8 +101,8 @@ def show_contacts(status):
 
 
 def native_params(settings):
-    # Full mode: fps -> encoder fps cap, width -> max output width, quality (20-90) -> bitrate 2-9 Mbit/s.
-    return {'fps': settings['fps'], 'maxWidth': settings['width'], 'bitrate': settings['quality'] * 100000}
+    # Full mode: fps -> encoder fps cap, width -> max output width, quality (20-90) -> bitrate 2-9 Mbit/s, codec -> h264|hevc.
+    return {'fps': settings['fps'], 'maxWidth': settings['width'], 'bitrate': settings['quality'] * 100000, 'codec': settings['codec']}
 
 
 def save_settings(wanted):
@@ -108,6 +113,8 @@ def save_settings(wanted):
 
 def apply_settings(value):
     global stream_settings, applied_settings
+    if isinstance(value, dict) and 'codec' not in value:
+        value = {**value, 'codec': stream_settings['codec']}   # a client that does not send the codec keeps the current one
     wanted = validate_settings(value)
     if FULL:
         with settings_lock:
@@ -116,9 +123,10 @@ def apply_settings(value):
             save_settings(wanted)
         return wanted
     with settings_lock:
-        send_capture({'type': 'settings', 'settings': wanted})
+        expected = {**wanted, 'codec': DEFAULT_SETTINGS['codec']}   # the capture helper only knows the JPEG settings
+        send_capture({'type': 'settings', 'settings': expected})
         with frames:
-            if not frames.wait_for(lambda: applied_settings == wanted or bool(capture_error), timeout=6) or applied_settings != wanted:
+            if not frames.wait_for(lambda: applied_settings == expected or bool(capture_error), timeout=6) or applied_settings != expected:
                 raise ValueError('Settings have not been applied yet. Try again after the picture appears.')
             stream_settings = wanted
         save_settings(wanted)

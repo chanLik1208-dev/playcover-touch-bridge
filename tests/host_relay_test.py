@@ -18,6 +18,7 @@ import host  # noqa: E402
 TOKEN = 'a' * 64
 host.TOKEN = TOKEN
 host.BUILD = Path(tempfile.mkdtemp())
+host.VIDEO_PORT = 19492   # private port: never talk to a real game's FrameTap on 19472
 controls = []
 
 
@@ -85,5 +86,19 @@ assert {'active': False} in controls, controls   # last viewer left -> game stop
 host.stream_settings = host.validate_settings({**host.DEFAULT_SETTINGS, 'quality': 50})
 host.apply_settings(host.stream_settings)
 time.sleep(0.2)
-assert {'fps': 60, 'maxWidth': 960, 'bitrate': 5000000} in controls, controls
-print('PASS: relay framing, auth, keyframe-on-connect, idle pause, settings mapping')
+assert {'fps': 60, 'maxWidth': 960, 'bitrate': 5000000, 'codec': 'h264'} in controls, controls
+# codec setting: validated, forwarded to FrameTap, persisted; a client that omits it keeps the current codec
+host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'hevc'})
+time.sleep(0.2)
+assert {'fps': 60, 'maxWidth': 960, 'bitrate': 4500000, 'codec': 'hevc'} in controls, controls
+assert json.loads((host.BUILD / 'stream-settings.json').read_text())['codec'] == 'hevc'
+older = {k: v for k, v in host.DEFAULT_SETTINGS.items() if k != 'codec'}
+assert host.apply_settings(older)['codec'] == 'hevc'
+for bad in ('av1', '', 5, None):
+    try:
+        host.validate_settings({**host.DEFAULT_SETTINGS, 'codec': bad})
+        raise SystemExit(f'codec {bad!r} should be rejected')
+    except ValueError:
+        pass
+host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'h264'})
+print('PASS: relay framing, auth, keyframe-on-connect, idle pause, settings mapping, codec setting')

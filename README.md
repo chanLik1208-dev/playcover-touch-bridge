@@ -99,6 +99,12 @@ The two dylibs are separate builds, so in `minimal` mode no FrameTap code is loa
 
 **Full mode details.** `FrameTap.m` swizzles `-[CAMetalLayer nextDrawable]`, `presentDrawable:*` / `commit` on the concrete command buffer class and `present*` on the drawable class. It adds one scale/convert pass to the game's own command buffer and hands the result to a VideoToolbox H.264 encoder. It only works while a phone is watching, never blocks the render thread (frames are dropped instead), and sets `framebufferOnly = NO` on the layer while streaming (restored afterwards; this can cost some GPU time). The stream is served at `/stream` (token header required) and settings map to encoder fps, max width and bitrate (quality 20-90 = 2-9 Mbit/s); the touch-marker option does not apply. WebCodecs only exists in secure contexts, so full mode serves HTTPS with a self-signed certificate (`PLAYTOUCH_TLS=0` turns that off, but then Safari has no `VideoDecoder`). The first visit needs "Show Details > visit this website" in Safari. If the browser has no WebCodecs, the page shows a notice and falls back to the JPEG capture helper.
 
+### Video codec: H.264 or HEVC (full mode)
+
+`codec` is part of the stream settings (`"h264"` default, or `"hevc"`): the **Stream** panel has a *Video codec* selector in full mode, `POST /settings` accepts `codec` (a client that omits it keeps the current codec), it is validated, persisted in `build/stream-settings.json` and forwarded to FrameTap as `{"codec":"h264"|"hevc"}`. Switching recreates the encoder session (HEVC Main, real-time, no frame reordering) and the next frame is a keyframe preceded by a new config packet; viewers need no reconnect.
+
+The packet format is unchanged except for the **config packet (type 0)**: its payload now starts with a 1-byte codec id (`1` = H.264, `2` = HEVC) followed by the Annex-B parameter sets with 4-byte start codes (H.264: SPS+PPS, HEVC: VPS+SPS+PPS). Older streams had no codec byte; since an Annex-B payload always starts with `0x00`, a first byte of `0` means "legacy H.264". Clients (index.html, the iOS app) accept both. In the browser HEVC is decoded with WebCodecs using an `hvc1.*` codec string and an hvcC description built from the VPS/SPS/PPS; if the browser cannot decode HEVC the page says so and stays on H.264 (the host is switched back).
+
 ### Headless (full mode): game window invisible on the Mac
 
 `PLAYTOUCH_HEADLESS` (default `1`, only meaningful with `PLAYTOUCH_INJECT=full`; `PLAYTOUCH_HEADLESS=0` shows the window normally):
@@ -135,7 +141,17 @@ How UIKit behaves: in these tests occlusion did **not** change the UIScene state
 
 Not in scope: the window cannot be used with the mouse any more (that is the point; use the phone), and anything that needs a visible window on the Mac (first-run dialogs, logins) needs `PLAYTOUCH_HEADLESS=0` once.
 
-Tests: `sh tests/run_frametap_test.sh` (FrameTap + encoder + packet format, no game needed), `python3 tests/host_relay_test.py` (host relay with a fake game), `sh tests/run_headless_test.sh` (headless routine + FrameTap on a macOS Metal window, with and without another process's window on top; `matrix` prints the experiment table; briefly shows a visible control window) and `sh tests/run_headless_catalyst_test.sh [inactive]` (the same dylib injected into a real Mac Catalyst probe app; `inactive` temporarily puts Finder in front and restores your front app).
+Tests: `sh tests/run_frametap_test.sh` (FrameTap + encoder + packet format for H.264, HEVC and a runtime codec switch, no game needed; uses private port 19482 so it also runs while a real bridge is up), `python3 tests/host_relay_test.py` (host relay with a fake game), `sh tests/run_headless_test.sh` (headless routine + FrameTap on a macOS Metal window, with and without another process's window on top; `matrix` prints the experiment table; briefly shows a visible control window) and `sh tests/run_headless_catalyst_test.sh [inactive]` (the same dylib injected into a real Mac Catalyst probe app; `inactive` temporarily puts Finder in front and restores your front app).
+
+## Native iPhone app (`ios/PlayTouch`)
+
+A native client for the same HTTP interface (UIKit + a SwiftUI connect screen, Apple frameworks only, iOS 17+, landscape, bundle id `local.playtouch.remote`). Scan the QR code printed by `host.py` (or paste the URL); the address and token are kept in the Keychain behind Face ID (`biometryCurrentSet`), the server certificate's SHA-256 is pinned on first use (trust-on-first-use). Full mode: `/stream` packets -> `AVSampleBufferDisplayLayer` (DisplayImmediately); minimal mode: `/frame` JPEG long-poll. Up to 10 fingers with stable ids, one batched `POST /input` in flight at a time, moves coalesced per display-link frame. The small `...` handle (top-left) opens fps / release touches / reconnect / codec / disconnect.
+
+```sh
+xcodebuild -project ios/PlayTouch/PlayTouch.xcodeproj -scheme PlayTouch -destination 'id=<device udid>' -allowProvisioningUpdates build
+xcrun devicectl device install app --device <device udid> <path to PlayTouch.app>
+sh ios/tests/run_ios_tests.sh      # parser / Annex-B / codec round trips + live test against the real host.py and FrameTap on macOS
+```
 
 ## Limits and measured results
 

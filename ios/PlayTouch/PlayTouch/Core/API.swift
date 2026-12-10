@@ -1,0 +1,155 @@
+import Foundation
+
+struct StreamSettings: Codable, Equatable {
+    var fps: Int
+    var width: Int
+    var quality: Int
+    var showTouches: Bool
+    var codec: String   // "h264" | "hevc"（舊 host 沒有這個欄位時當作 h264）
+
+    init(fps: Int, width: Int, quality: Int, showTouches: Bool, codec: String = "h264") {
+        self.fps = fps; self.width = width; self.quality = quality; self.showTouches = showTouches; self.codec = codec
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fps = try c.decode(Int.self, forKey: .fps)
+        width = try c.decode(Int.self, forKey: .width)
+        quality = try c.decode(Int.self, forKey: .quality)
+        showTouches = try c.decode(Bool.self, forKey: .showTouches)
+        codec = (try? c.decode(String.self, forKey: .codec)) ?? "h264"
+    }
+}
+
+struct SettingsResponse: Decodable {
+    var settings: StreamSettings
+    var inject: String?
+}
+
+/// POST /input 的回覆（op = status / keepalive / touch / reset）
+struct HostStatus: Decodable {
+    var windowReady: Bool?
+    var width: Double?
+    var height: Double?
+    var error: String?
+}
+
+enum APIError: LocalizedError {
+    case pinMismatch
+    case unauthorized
+    case http(Int, String)
+    case badResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .pinMismatch:
+            return NSLocalizedString("The server certificate changed since the first connection. Forget the saved connection and scan the QR code again if you trust this host.", comment: "")
+        case .unauthorized:
+            return NSLocalizedString("The host rejected the token or address. Scan the latest QR code.", comment: "")
+        case .http(let code, let message):
+            return message.isEmpty ? "HTTP \(code)" : message
+        case .badResponse:
+            return NSLocalizedString("Unexpected reply from the host.", comment: "")
+        }
+    }
+
+    /// 重試也沒用的錯誤
+    var isFatal: Bool {
+        switch self {
+        case .pinMismatch, .unauthorized: return true
+        default: return false
+        }
+    }
+}
+
+/// host.py 的 HTTP 介面。所有請求都帶 X-PlayTouch-Token，不送 Origin（host.py 只接受沒有 Origin 或同源）。
+final class PlayTouchAPI {
+    let link: Link
+    private let delegate: PinningDelegate
+    private let session: URLSession
+
+    init(link: Link, pins: PinStore) {
+        self.link = link
+        delegate = PinningDelegate(endpoint: link.endpoint, pins: pins)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.httpMaximumConnectionsPerHost = 6
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    func invalidate() { session.invalidateAndCancel() }
+
+    private func request(_ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 8) -> URLRequest {
+        var r = URLRequest(url: URL(string: path, relativeTo: link.baseURL)!.absoluteURL)
+        r.httpMethod = method
+        r.timeoutInterval = timeout
+        r.setValue(link.token, forHTTPHeaderField: "X-PlayTouch-Token")
+        if let body {
+            r.httpBody = body
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return r
+    }
+
+    private func perform(_ r: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await session.data(for: r)
+            guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+            return (data, http)
+        } catch {
+            if delegate.mismatch { throw APIError.pinMismatch }
+            throw error
+        }
+    }
+
+    private func check(_ data: Data, _ http: HTTPURLResponse) throws {
+        guard !(200..<300).contains(http.statusCode) else { return }
+        if http.statusCode == 403 { throw APIError.unauthorized }
+        let message = (try? JSONDecoder().decode(HostStatus.self, from: data))?.error ?? ""
+        throw APIError.http(http.statusCode, message)
+    }
+
+    func settings() async throws -> SettingsResponse {
+        let (data, http) = try await perform(request("/settings"))
+        try check(data, http)
+        guard let value = try? JSONDecoder().decode(SettingsResponse.self, from: data) else { throw APIError.badResponse }
+        return value
+    }
+
+    @discardableResult
+    func postSettings(_ s: StreamSettings) async throws -> StreamSettings {
+        let (data, http) = try await perform(request("/settings", method: "POST", body: try JSONEncoder().encode(s)))
+        try check(data, http)
+        struct Reply: Decodable { var settings: StreamSettings }
+        guard let r = try? JSONDecoder().decode(Reply.self, from: data) else { throw APIError.badResponse }
+        return r.settings
+    }
+
+    /// POST /input。op 為 touch / reset / status / keepalive。
+    @discardableResult
+    func input(_ op: String, events: [TouchEvent]? = nil) async throws -> HostStatus {
+        struct Body: Encodable { var op: String; var events: [TouchEvent]? }
+        let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(Body(op: op, events: events))))
+        try check(data, http)
+        return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
+    }
+
+    func keyframe() async {
+        _ = try? await perform(request("/keyframe", method: "POST", body: Data("{}".utf8)))
+    }
+
+    /// 極簡模式：JPEG long-poll。204 = 這 5 秒內沒有新畫面（回傳 nil）。
+    func frame(after number: Int) async throws -> (data: Data, number: Int)? {
+        let (data, http) = try await perform(request("/frame?after=\(number)", timeout: 8))
+        if http.statusCode == 204 { return nil }
+        try check(data, http)
+        guard let n = http.value(forHTTPHeaderField: "X-Frame-Number").flatMap(Int.init) else { throw APIError.badResponse }
+        return (data, n)
+    }
+
+    func streamRequest() -> URLRequest { request("/stream", timeout: 15) }
+}

@@ -1,0 +1,237 @@
+import UIKit
+import AVFoundation
+import VideoToolbox
+
+final class PlayViewController: UIViewController {
+    var onConnected: (() -> Void)?
+    var onExit: ((String?) -> Void)?
+
+    private let session: PlaySession
+    private let video = VideoView()
+    private let surface = TouchSurface()
+    private let handle = UIButton(type: .system)
+    private let panel = UIView()
+    private let statusLabel = UILabel()
+    private let codecControl = UISegmentedControl(items: ["H.264", "HEVC"])
+    private let codecCaption = UILabel()
+    private var displayLink: CADisplayLink?
+    private var observers: [NSObjectProtocol] = []
+    private var exited = false
+    private var settingCodec = false
+
+    init(link: Link, pins: PinStore) {
+        session = PlaySession(link: link, pins: pins)
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    // 全螢幕、不顯示狀態列 / Home 指示條，邊緣系統手勢延後一次
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        video.frame = view.bounds
+        video.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(video)
+        surface.frame = view.bounds
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        surface.session = session
+        surface.contentRect = { [weak self] in self?.video.contentRect ?? .zero }
+        view.addSubview(surface)
+        buildOverlay()
+        wireSession()
+    }
+
+    private func wireSession() {
+        let renderer = video.displayLayer.sampleBufferRenderer
+        session.onSample = { sb in
+            if renderer.status == .failed { renderer.flush() }
+            renderer.enqueue(sb)
+        }
+        session.isDisplayReady = {
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush(); return false }
+            return renderer.isReadyForMoreMediaData
+        }
+        session.onFlushVideo = { renderer.flush() }
+        session.onImage = { [weak self] image in self?.video.setImage(image) }
+        session.onAspect = { [weak self] a in self?.video.aspect = a }
+        session.onStatus = { [weak self] text in self?.statusLabel.text = text }
+        session.onMode = { [weak self] mode in
+            guard let self else { return }
+            video.showImages(mode == .minimal)
+            codecControl.isEnabled = mode == .full && !settingCodec
+            codecCaption.alpha = mode == .full ? 1 : 0.4
+            if mode == .full { Task { await self.syncCodec() } }
+        }
+        session.onClearFingers = { [weak self] in self?.surface.clear() }
+        session.onConnected = { [weak self] in self?.onConnected?() }
+        session.onFatal = { [weak self] message in self?.leave(message) }
+    }
+
+    // MARK: 小型浮動面板（fps / 重新連線 / 中斷）
+    private func buildOverlay() {
+        var cfg = UIButton.Configuration.filled()
+        cfg.image = UIImage(systemName: "ellipsis")
+        cfg.baseBackgroundColor = UIColor.black.withAlphaComponent(0.45)
+        cfg.baseForegroundColor = .white
+        cfg.cornerStyle = .capsule
+        handle.configuration = cfg
+        handle.alpha = 0.35
+        handle.accessibilityLabel = NSLocalizedString("Controls", comment: "")
+        handle.addAction(UIAction { [weak self] _ in self?.togglePanel() }, for: .touchUpInside)
+        handle.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(handle)
+
+        panel.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        panel.layer.cornerRadius = 16
+        panel.isHidden = true
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
+
+        statusLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = .white
+        statusLabel.numberOfLines = 2
+        statusLabel.text = NSLocalizedString("Connecting…", comment: "")
+        statusLabel.widthAnchor.constraint(equalToConstant: 190).isActive = true
+
+        codecCaption.text = NSLocalizedString("Video codec", comment: "")
+        codecCaption.font = .systemFont(ofSize: 11)
+        codecCaption.textColor = .lightGray
+        codecControl.selectedSegmentIndex = 0
+        codecControl.isEnabled = false
+        codecControl.addAction(UIAction { [weak self] _ in self?.codecChanged() }, for: .valueChanged)
+        if !VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { codecControl.setEnabled(false, forSegmentAt: 1) }
+
+        func button(_ title: String, destructive: Bool = false, _ action: @escaping () -> Void) -> UIButton {
+            var c = UIButton.Configuration.tinted()
+            c.title = title
+            c.baseForegroundColor = destructive ? .systemRed : .white
+            c.baseBackgroundColor = destructive ? .systemRed : .white
+            c.buttonSize = .small
+            let b = UIButton(configuration: c)
+            b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            return b
+        }
+        let stack = UIStackView(arrangedSubviews: [
+            statusLabel,
+            button(NSLocalizedString("Release touches", comment: "")) { [weak self] in Task { await self?.session.releaseAll() } },
+            button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
+            codecCaption, codecControl,
+            button(NSLocalizedString("Disconnect", comment: ""), destructive: true) { [weak self] in self?.leave(nil) },
+            button(NSLocalizedString("Hide", comment: "")) { [weak self] in self?.togglePanel() },
+        ])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.alignment = .fill
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(stack)
+        NSLayoutConstraint.activate([
+            handle.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+            handle.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            handle.widthAnchor.constraint(equalToConstant: 44), handle.heightAnchor.constraint(equalToConstant: 32),
+            panel.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 8),
+            panel.topAnchor.constraint(equalTo: handle.topAnchor),
+            stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12),
+        ])
+    }
+
+    private func togglePanel() {
+        panel.isHidden.toggle()
+        handle.alpha = panel.isHidden ? 0.35 : 0.9
+        if !panel.isHidden { Task { await syncCodec() } }
+    }
+
+    // MARK: codec
+    private func syncCodec() async {
+        guard let s = try? await session.refreshSettings() else { return }
+        codecControl.selectedSegmentIndex = s.codec == "hevc" ? 1 : 0
+    }
+
+    private func codecChanged() {
+        guard var s = session.settings else { return }
+        let wanted = codecControl.selectedSegmentIndex == 1 ? "hevc" : "h264"
+        guard wanted != s.codec else { return }
+        s.codec = wanted
+        settingCodec = true
+        codecControl.isEnabled = false
+        Task {
+            do {
+                try await session.apply(s)
+            } catch {
+                statusLabel.text = error.localizedDescription
+                codecControl.selectedSegmentIndex = s.codec == "hevc" ? 0 : 1   // 還原
+            }
+            settingCodec = false
+            codecControl.isEnabled = session.mode == .full
+        }
+    }
+
+    // MARK: 連線
+    private func reconnect() {
+        Task {
+            await session.pause()
+            session.start()
+        }
+    }
+
+    private func leave(_ message: String?) {
+        guard !exited else { return }
+        exited = true
+        Task {
+            await session.shutdown()
+            onExit?(message)
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        UIApplication.shared.isIdleTimerDisabled = true   // 玩的時候不要自動鎖螢幕（等同網頁的 wake lock）
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        let nc = NotificationCenter.default
+        observers = [
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.background() }
+            },
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.exited else { return }
+                    self.session.start()
+                }
+            },
+        ]
+        session.start()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
+        displayLink?.invalidate()
+        displayLink = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers = []
+    }
+
+    @objc private func tick() { session.flushTouches() }
+
+    /// 進背景 / 被控制中心蓋住：放開所有觸控、通知 host、停掉串流（Mac 就不再編碼）。
+    private func background() {
+        let app = UIApplication.shared
+        final class Box: @unchecked Sendable { var id = UIBackgroundTaskIdentifier.invalid }
+        let box = Box()
+        box.id = app.beginBackgroundTask { app.endBackgroundTask(box.id) }
+        Task {
+            await session.pause()
+            if box.id != .invalid { app.endBackgroundTask(box.id) }
+        }
+    }
+}

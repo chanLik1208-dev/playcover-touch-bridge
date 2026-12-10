@@ -1,0 +1,39 @@
+/* 連線畫面 */
+"Control a PlayCover game on your Mac from this iPhone, over the same Wi-Fi." = "用這支 iPhone 在同一個 Wi-Fi 下操控 Mac 上的 PlayCover 遊戲。";
+"Reconnect with Face ID" = "用 Face ID 重新連線";
+"Scan QR code" = "掃描 QR code";
+"Paste" = "貼上";
+"Connect" = "連線";
+"Forget saved connection" = "忘記已儲存的連線";
+"Forget the saved address, token and certificate fingerprint?" = "要刪除已儲存的位址、token 和憑證指紋嗎？";
+"Forget" = "忘記";
+"Cancel" = "取消";
+"Saved connection removed." = "已刪除儲存的連線。";
+"That is not a PlayTouch link. It should look like https://192.168.x.x:19470/#token" = "這不是 PlayTouch 的連結。格式應該像 https://192.168.x.x:19470/#token";
+"Unlock the saved connection to your Mac" = "解鎖已儲存的 Mac 連線";
+"Unlock cancelled" = "已取消解鎖";
+"Face ID is not available. The saved connection can no longer be unlocked; forget it and scan again." = "Face ID 不可用（可能臉部資料變更過），無法再解鎖已儲存的連線。請忘記後重新掃描。";
+"Keychain error (%d)" = "鑰匙圈錯誤（%d）";
+
+/* 掃描 */
+"Point the camera at the QR code shown on the Mac" = "把相機對準 Mac 上顯示的 QR code";
+"Camera access is off. Enable it in Settings, or paste the link instead." = "相機權限未開啟。請到「設定」開啟，或改用貼上連結。";
+"No camera available. Paste the link instead." = "沒有可用的相機，請改用貼上連結。";
+
+/* 遊玩畫面 */
+"Controls" = "控制";
+"Connecting…" = "連線中…";
+"Connecting to image…" = "正在連接畫面…";
+"Image not available yet" = "畫面還沒準備好";
+"Release touches" = "放開所有觸控";
+"Reconnect" = "重新連線";
+"Disconnect" = "中斷連線";
+"Hide" = "隱藏";
+"Video codec" = "影像編碼";
+"%d fingers · LAN" = "%d 指 · 區網";
+"Open the game window on the Mac" = "請先在 Mac 上開啟遊戲視窗";
+
+/* 錯誤 */
+"The server certificate changed since the first connection. Forget the saved connection and scan the QR code again if you trust this host." = "伺服器憑證和第一次連線時不同。如果你信任這台主機，請先忘記已儲存的連線，再重新掃描 QR code。";
+"The host rejected the token or address. Scan the latest QR code." = "主機拒絕了這個 token 或位址。請掃描最新的 QR code。";
+"Unexpected reply from the host." = "主機回覆了無法理解的內容。";

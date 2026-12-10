@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "PlayTouch";
+"NSCameraUsageDescription" = "掃描 Mac 上顯示的 QR code 來連線。";
+"NSFaceIDUsageDescription" = "用 Face ID 解鎖已儲存的 Mac 連線資訊。";
+"NSLocalNetworkUsageDescription" = "連到區域網路上的 PlayTouch 主機（你的 Mac）。";

@@ -91,6 +91,14 @@ static NSArray<NSData *> *splitAnnexB(NSData *d) {
     return nals;
 }
 
+// Config payload = [codec id byte: 1 = H.264, 2 = HEVC] + Annex-B parameter sets (legacy: no byte, starts with 0x00 = H.264).
+static int cfgCodec(NSData *pl, NSData **body) {
+    const uint8_t *b = pl.bytes;
+    if (pl.length && b[0] != 0) { *body = [pl subdataWithRange:NSMakeRange(1, pl.length - 1)]; return b[0]; }
+    *body = pl; return 1;
+}
+static int nalType(int codec, NSData *n) { uint8_t b0 = ((const uint8_t *)n.bytes)[0]; return codec == 2 ? (b0 >> 1) & 0x3f : b0 & 0x1f; }
+
 // ---- decoding ----
 static NSMutableArray *gDecoded;   // @[@(w), @(h), @(r), @(g), @(b), @(ptsUs)] per frame
 static void decodeOut(void *ref, void *frameRef, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur) {
@@ -109,11 +117,14 @@ static void decodeAll(void) {
     for (NSUInteger i = 0; i < gTypes.count; i++) {
         int type = [gTypes[i] intValue]; NSData *pl = gPayloads[i];
         if (type == FTConfig) {
-            NSArray *nals = splitAnnexB(pl);
+            NSData *body = nil; int codec = cfgCodec(pl, &body);
+            NSArray *nals = splitAnnexB(body);
             const uint8_t *ptrs[8]; size_t sizes[8]; int c = 0;
             for (NSData *n in nals) if (c < 8) { ptrs[c] = n.bytes; sizes[c] = n.length; c++; }
             CMVideoFormatDescriptionRef nfd = NULL;
-            if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, c, ptrs, sizes, 4, &nfd) != noErr) continue;
+            OSStatus fst = codec == 2 ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, c, ptrs, sizes, 4, NULL, &nfd)
+                                      : CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, c, ptrs, sizes, 4, &nfd);
+            if (fst != noErr) { failures++; printf("FAIL: format description from config (codec %d, status %d)\n", codec, (int)fst); continue; }
             if (fd && CMFormatDescriptionEqual(fd, nfd)) { CFRelease(nfd); continue; }
             if (dec) { VTDecompressionSessionWaitForAsynchronousFrames(dec); VTDecompressionSessionInvalidate(dec); CFRelease(dec); dec = NULL; }
             if (fd) CFRelease(fd);
@@ -145,8 +156,10 @@ static void decodeAll(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         const char *name = argc > 1 ? argv[1] : "bgra";
+        const char *codecArg = argc > 2 ? argv[2] : "h264";   // h264 | hevc | switch (h264 -> hevc -> h264 while running)
+        BOOL wantHevc = !strcmp(codecArg, "hevc"), doSwitch = !strcmp(codecArg, "switch");
         gFmt = !strcmp(name, "srgb") ? MTLPixelFormatBGRA8Unorm_sRGB : !strcmp(name, "bgr10a2") ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
-        printf("== drawable format: %s ==\n", name);
+        printf("== drawable format: %s, codec: %s ==\n", name, codecArg);
         const char *token = "0123456789abcdef0123456789abcdef0123";
         ftStart(token);
         gPayloads = [NSMutableArray array]; gTypes = [NSMutableArray array]; gPtses = [NSMutableArray array]; gDecoded = [NSMutableArray array];
@@ -168,7 +181,7 @@ int main(int argc, char **argv) {
 
         int fd = connectClient();
         CHECK(fd >= 0, "connect to 19472");
-        NSString *auth = [NSString stringWithFormat:@"{\"token\":\"%s\"}\n{\"fps\":60,\"bitrate\":3000000,\"maxWidth\":640}\n", token];
+        NSString *auth = [NSString stringWithFormat:@"{\"token\":\"%s\"}\n{\"fps\":60,\"bitrate\":3000000,\"maxWidth\":640%s}\n", token, wantHevc ? ",\"codec\":\"hevc\"" : ""];
         send(fd, auth.UTF8String, auth.length, 0);
         readPackets(fd, 2.5);
         NSUInteger phase1 = gTypes.count;
@@ -184,6 +197,27 @@ int main(int argc, char **argv) {
         readPackets(fd, 2.0);
 
         // pause: no more packets, framebufferOnly restored
+        if (doSwitch) {
+            NSUInteger mark = gTypes.count;
+            const char *toHevc = "{\"codec\":\"hevc\"}\n"; send(fd, toHevc, strlen(toHevc), 0);
+            readPackets(fd, 1.5);
+            BOOL cfgThenKey = NO; int seen = 0;
+            for (NSUInteger i = mark; i < gTypes.count; i++) {
+                if ([gTypes[i] intValue] == FTConfig) { NSData *b; seen = cfgCodec(gPayloads[i], &b); }
+                else if ([gTypes[i] intValue] == FTKey && seen == 2) { cfgThenKey = YES; break; }
+                else if ([gTypes[i] intValue] == FTDelta && seen != 2 && i > mark + 8) break;
+            }
+            CHECK(cfgThenKey, "switching to HEVC at runtime emits an HEVC config followed by a keyframe");
+            mark = gTypes.count;
+            const char *toH264 = "{\"codec\":\"h264\"}\n"; send(fd, toH264, strlen(toH264), 0);
+            readPackets(fd, 1.5);
+            cfgThenKey = NO; seen = 0;
+            for (NSUInteger i = mark; i < gTypes.count; i++) {
+                if ([gTypes[i] intValue] == FTConfig) { NSData *b; seen = cfgCodec(gPayloads[i], &b); }
+                else if ([gTypes[i] intValue] == FTKey && seen == 1) { cfgThenKey = YES; break; }
+            }
+            CHECK(cfgThenKey, "switching back to H.264 emits an H.264 config followed by a keyframe");
+        }
         const char *off = "{\"active\":false}\n"; send(fd, off, strlen(off), 0);
         readPackets(fd, 0.6);   // drain what was already in flight
         NSUInteger n0 = gTypes.count;
@@ -198,21 +232,38 @@ int main(int argc, char **argv) {
 
         // ---- analyse
         NSUInteger cfg = 0, key = 0, delta = 0; BOOL monotonic = YES; uint64_t last = 0; BOOL nalOK = YES, firstIsConfig = [gTypes.firstObject intValue] == FTConfig;
+        int cur = 0; BOOL sawH264 = NO, sawHevc = NO;
         for (NSUInteger i = 0; i < gTypes.count; i++) {
             int t = [gTypes[i] intValue]; uint64_t p = [gPtses[i] unsignedLongLongValue];
-            if (t == FTConfig) { cfg++; NSMutableSet *kinds = [NSMutableSet set]; for (NSData *n in splitAnnexB(gPayloads[i])) [kinds addObject:@(((const uint8_t *)n.bytes)[0] & 0x1f)];
-                if (![kinds containsObject:@7] || ![kinds containsObject:@8]) nalOK = NO; continue; }
+            if (t == FTConfig) {
+                cfg++; NSData *body; cur = cfgCodec(gPayloads[i], &body);
+                if (cur == 2) sawHevc = YES; else sawH264 = YES;
+                NSMutableSet *kinds = [NSMutableSet set]; for (NSData *n in splitAnnexB(body)) [kinds addObject:@(nalType(cur, n))];
+                if (cur == 2 ? (![kinds containsObject:@32] || ![kinds containsObject:@33] || ![kinds containsObject:@34])
+                             : (![kinds containsObject:@7] || ![kinds containsObject:@8])) nalOK = NO;
+                continue; }
+            if (cur == 0) { nalOK = NO; continue; }
             if (p + 1000 < last && t != FTKey) monotonic = NO;
             last = p;
-            int want = t == FTKey ? 5 : 1; BOOL found = NO;
-            for (NSData *n in splitAnnexB(gPayloads[i])) { int nt = ((const uint8_t *)n.bytes)[0] & 0x1f; if (nt == want) found = YES; if (t == FTDelta && nt == 5) nalOK = NO; }
+            BOOL found = NO;
+            for (NSData *n in splitAnnexB(gPayloads[i])) {
+                int nt = nalType(cur, n);
+                BOOL idr = cur == 2 ? (nt == 19 || nt == 20) : nt == 5;
+                BOOL slice = cur == 2 ? (nt == 0 || nt == 1) : nt == 1;
+                if (t == FTKey && idr) found = YES;
+                if (t == FTDelta && slice) found = YES;
+                if (t == FTDelta && idr) nalOK = NO;
+            }
             if (!found) nalOK = NO;
             if (t == FTKey) key++; else if (t == FTDelta) delta++;
         }
         printf("packets: %lu total (config %lu, key %lu, delta %lu); first phase %lu\n", (unsigned long)gTypes.count, (unsigned long)cfg, (unsigned long)key, (unsigned long)delta, (unsigned long)phase1);
         CHECK(firstIsConfig, "first packet is a config packet");
         CHECK(cfg >= 1 && key >= 1 && delta >= 20, "has config, keyframes and delta frames");
-        CHECK(nalOK, "config has SPS(7)+PPS(8); keyframes carry IDR(5); deltas carry non-IDR(1)");
+        CHECK(nalOK, "config has SPS+PPS (HEVC: VPS+SPS+PPS); keyframes carry IDR; deltas carry non-IDR slices");
+        if (wantHevc) CHECK(sawHevc && !sawH264, "stream is HEVC from the first config (codec id byte 2)");
+        else if (!doSwitch) CHECK(sawH264 && !sawHevc, "stream is H.264 by default (codec id byte 1)");
+        else CHECK(sawH264 && sawHevc, "both codec ids seen during the switch test");
         CHECK(monotonic, "pts non-decreasing");
         CHECK(phase1 > 60, "phase 1 (~2.5 s at 60 fps) delivered %lu packets", (unsigned long)phase1);
 

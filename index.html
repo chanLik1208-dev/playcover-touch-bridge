@@ -20,7 +20,7 @@ dialog{width:min(430px,92vw);max-height:calc(100dvh - 24px);overflow:auto;backgr
 <dialog id="settingsDialog" aria-labelledby="settingsTitle">
 <h1 id="settingsTitle">Stream settings</h1>
 <div id="presets"><button data-preset="fast">Responsive</button><button data-preset="balanced">Balanced</button><button data-preset="sharp">Sharp</button></div>
-<div class="fields"><label>Target FPS<select id="fps"><option>30</option><option>45</option><option selected>60</option></select></label><label>Image width<select id="width"><option value="640">640 px</option><option value="960" selected>960 px</option><option value="1280">1280 px</option><option value="1600">1600 px</option></select></label></div>
+<div class="fields"><label>Target FPS<select id="fps"><option>30</option><option>45</option><option selected>60</option></select></label><label>Image width<select id="width"><option value="640">640 px</option><option value="960" selected>960 px</option><option value="1280">1280 px</option><option value="1600">1600 px</option></select></label><label id="codecLabel" hidden>Video codec<select id="codec"><option value="h264" selected>H.264</option><option value="hevc">HEVC</option></select></label></div>
 <label for="quality"><span id="qualityName">Image quality</span> <output id="qualityValue">45%</output></label><input type="range" id="quality" min="20" max="90" step="5" value="45">
 <label class="check"><input id="showTouches" type="checkbox" checked>Touch markers on Mac</label>
 <fieldset id="toolbarOptions"><legend>Toolbar</legend>
@@ -83,7 +83,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden){clearLocal
 addEventListener('contextmenu',e=>e.preventDefault());
 setInterval(async()=>{if(document.hidden)return;try{const s=await rpc(fingers.size?'keepalive':'status');if(!s.windowReady)throw Error('Open the HSR window');if(!native){ratio=s.width/s.height;fit()}connected=true;if(!fingers.size)state.textContent=displayFPS+'/'+targetFPS+' fps · '+streamWidth+' px'}catch(e){connected=false;state.textContent=e.message}},900);
 const dialog=document.querySelector('#settingsDialog'),errorLabel=document.querySelector('#settingError'),applyButton=document.querySelector('#apply');
-function setFields(s){for(const k of ['fps','width','quality'])document.getElementById(k).value=s[k];document.querySelector('#showTouches').checked=s.showTouches;document.querySelector('#qualityValue').textContent=qText(s.quality)}
+function setFields(s){for(const k of ['fps','width','quality'])document.getElementById(k).value=s[k];if(s.codec)document.querySelector('#codec').value=s.codec;document.querySelector('#showTouches').checked=s.showTouches;document.querySelector('#qualityValue').textContent=qText(s.quality)}
 function qText(v){return native?(v/10).toFixed(1)+' Mbit/s':v+'%'}
 async function getSettings(){const r=await fetch('/settings',{headers});if(!r.ok)throw Error('Settings are not available yet');const data=await r.json();setFields(data.settings);targetFPS=data.settings.fps;streamWidth=data.settings.width}
 document.querySelector('#settingsButton').onclick=async()=>{await reset();dialog.showModal();errorLabel.textContent='';try{await getSettings()}catch(e){errorLabel.textContent=e.message}};
@@ -91,7 +91,7 @@ document.querySelector('#closeSettings').onclick=()=>dialog.close();
 document.querySelector('#quality').oninput=e=>document.querySelector('#qualityValue').textContent=qText(e.target.value);
 const presets={fast:{fps:60,width:640,quality:35},balanced:{fps:60,width:960,quality:45},sharp:{fps:30,width:1280,quality:70}};
 for(const button of document.querySelectorAll('[data-preset]'))button.onclick=()=>setFields({...presets[button.dataset.preset],showTouches:document.querySelector('#showTouches').checked});
-applyButton.onclick=async()=>{applyButton.disabled=true;errorLabel.textContent='Applying…';const settings={fps:Number(document.querySelector('#fps').value),width:Number(document.querySelector('#width').value),quality:Number(document.querySelector('#quality').value),showTouches:document.querySelector('#showTouches').checked};try{const r=await fetch('/settings',{method:'POST',headers,body:JSON.stringify(settings)});const data=await r.json();if(!r.ok)throw Error(data.error);targetFPS=data.settings.fps;streamWidth=data.settings.width;errorLabel.textContent='Saved';dialog.close()}catch(e){errorLabel.textContent=e.message}finally{applyButton.disabled=false}};
+applyButton.onclick=async()=>{applyButton.disabled=true;errorLabel.textContent='Applying…';const settings={fps:Number(document.querySelector('#fps').value),width:Number(document.querySelector('#width').value),quality:Number(document.querySelector('#quality').value),showTouches:document.querySelector('#showTouches').checked,codec:native?document.querySelector('#codec').value:'h264'};try{if(settings.codec==='hevc'&&!await hevcSupported()){document.querySelector('#codec').value='h264';throw Error('This browser cannot decode HEVC. Keeping H.264.')}const r=await fetch('/settings',{method:'POST',headers,body:JSON.stringify(settings)});const data=await r.json();if(!r.ok)throw Error(data.error);targetFPS=data.settings.fps;streamWidth=data.settings.width;errorLabel.textContent='Saved';dialog.close()}catch(e){errorLabel.textContent=e.message}finally{applyButton.disabled=false}};
 let lastStats=performance.now();setInterval(()=>{const now=performance.now();displayFPS=Math.round(drawnFrames*1000/(now-lastStats));drawnFrames=0;lastStats=now;document.querySelector('#metrics').textContent='Showing '+displayFPS+' fps · target '+targetFPS+' fps. Choose Responsive for a lighter image.'},1000);
 // Native image presentation avoids Android's desynchronized-canvas surface freezing after UI transitions.
 async function drawFrames(){let number=-1,shownURL='';while(true){if(document.hidden){await new Promise(r=>setTimeout(r,200));continue}let nextURL='';try{const response=await fetch('/frame?after='+number,{headers,cache:'no-store',signal:AbortSignal.timeout(8000)});if(response.status===204)continue;if(!response.ok)throw Error('Image not available yet');nextURL=URL.createObjectURL(await response.blob());video.src=nextURL;await video.decode();if(shownURL)URL.revokeObjectURL(shownURL);shownURL=nextURL;nextURL='';number=Number(response.headers.get('X-Frame-Number'));drawnFrames++}catch(e){if(nextURL)URL.revokeObjectURL(nextURL);state.textContent='Connecting to image…';await new Promise(r=>setTimeout(r,300))}}}
@@ -102,11 +102,29 @@ let decoder=null,cfgKey='',needKey=true,pendingFrame=null,paintHandle=0,streamAb
 function requestKeyframe(){if(performance.now()-lastKeyReq<1000)return;lastKeyReq=performance.now();fetch('/keyframe',{method:'POST',headers,body:'{}'}).catch(()=>{})}
 function splitAnnexB(d){const nals=[];let i=0,start=-1;while(i+2<d.length){if(d[i]===0&&d[i+1]===0&&d[i+2]===1){if(start>=0){let e=i;if(d[e-1]===0)e--;nals.push(d.subarray(start,e))}start=i+3;i+=3}else i++}if(start>=0)nals.push(d.subarray(start));return nals}
 function toAVCC(d){const nals=splitAnnexB(d);let n=0;for(const x of nals)n+=4+x.length;const out=new Uint8Array(n),v=new DataView(out.buffer);let o=0;for(const x of nals){v.setUint32(o,x.length);out.set(x,o+4);o+=4+x.length}return out}
-function configure(payload){const nals=splitAnnexB(payload),sps=nals.find(x=>(x[0]&31)===7),pps=nals.find(x=>(x[0]&31)===8);if(!sps||!pps)return;const key=Array.from(payload).join();if(key===cfgKey&&decoder&&decoder.state==='configured')return;
-const hex=b=>b.toString(16).padStart(2,'0'),codec='avc1.'+hex(sps[1])+hex(sps[2])+hex(sps[3]);
-const avcC=new Uint8Array(11+sps.length+pps.length);avcC.set([1,sps[1],sps[2],sps[3],0xFF,0xE1,sps.length>>8,sps.length&255]);avcC.set(sps,8);let o=8+sps.length;avcC.set([1,pps.length>>8,pps.length&255],o);avcC.set(pps,o+3);
+// HEVC helpers: build the hvc1 codec string and the hvcC description from VPS/SPS/PPS (profile_tier_level sits in the first bytes of the SPS).
+function stripEPB(d){const o=[];for(let i=0;i<d.length;i++){if(i>=2&&d[i]===3&&d[i-1]===0&&d[i-2]===0)continue;o.push(d[i])}return Uint8Array.from(o)}
+function hevcConfig(vps,sps,pps){const r=stripEPB(sps.subarray(2)),space=r[1]>>6,tier=(r[1]>>5)&1,idc=r[1]&31,compat=r.subarray(2,6),cons=r.subarray(6,12),level=r[12];
+let flags=((compat[0]<<24)|(compat[1]<<16)|(compat[2]<<8)|compat[3])>>>0,rev=0;for(let i=0;i<32;i++)rev=((rev<<1)|((flags>>>i)&1))>>>0;
+const tail=Array.from(cons);while(tail.length&&tail[tail.length-1]===0)tail.pop();
+const codec='hvc1.'+['','A','B','C'][space]+idc+'.'+rev.toString(16).toUpperCase()+'.'+(tier?'H':'L')+level+tail.map(x=>'.'+x.toString(16).toUpperCase()).join('');
+const arrays=[[32,vps],[33,sps],[34,pps]];let n=23;for(const[,x]of arrays)n+=5+x.length;const d=new Uint8Array(n),v=new DataView(d.buffer);
+d[0]=1;d[1]=(space<<6)|(tier<<5)|idc;d.set(compat,2);d.set(cons,6);d[12]=level;d[13]=0xF0;d[14]=0;d[15]=0xFC;d[16]=0xFD;d[17]=0xF8;d[18]=0xF8;d[19]=0;d[20]=0;d[21]=(1<<3)|(1<<2)|3;d[22]=3;
+let o=23;for(const[type,x]of arrays){d[o]=0x80|type;v.setUint16(o+1,1);v.setUint16(o+3,x.length);d.set(x,o+5);o+=5+x.length}return{codec,description:d}}
+let activeCodec='h264',codecFallbackDone=false;
+async function hevcSupported(){try{return !!window.VideoDecoder&&(await VideoDecoder.isConfigSupported({codec:'hvc1.1.6.L93.B0'})).supported}catch(e){return false}}
+async function fallbackToH264(reason){if(codecFallbackDone)return;codecFallbackDone=true;notice(reason+' Keeping H.264.');document.querySelector('#codec').value='h264';try{const r=await fetch('/settings',{headers}),s=(await r.json()).settings;s.codec='h264';await fetch('/settings',{method:'POST',headers,body:JSON.stringify(s)})}catch(e){}codecFallbackDone=false}
+// config packet payload: [codec id: 1 = H.264, 2 = HEVC] + Annex-B parameter sets; older hosts send plain Annex-B (first byte 0) = H.264.
+function configure(payload){let hevc=false;if(payload[0]!==0){hevc=payload[0]===2;payload=payload.subarray(1)}
+const nals=splitAnnexB(payload);let codec,avcC;
+if(hevc){const t=x=>(x[0]>>1)&63,vps=nals.find(x=>t(x)===32),sps=nals.find(x=>t(x)===33),pps=nals.find(x=>t(x)===34);if(!vps||!sps||!pps)return;({codec,description:avcC}=hevcConfig(vps,sps,pps))}
+else{const sps=nals.find(x=>(x[0]&31)===7),pps=nals.find(x=>(x[0]&31)===8);if(!sps||!pps)return;
+const hex=b=>b.toString(16).padStart(2,'0');codec='avc1.'+hex(sps[1])+hex(sps[2])+hex(sps[3]);
+avcC=new Uint8Array(11+sps.length+pps.length);avcC.set([1,sps[1],sps[2],sps[3],0xFF,0xE1,sps.length>>8,sps.length&255]);avcC.set(sps,8);let o=8+sps.length;avcC.set([1,pps.length>>8,pps.length&255],o);avcC.set(pps,o+3)}
+const key=(hevc?'h':'a')+Array.from(payload).join();if(key===cfgKey&&decoder&&decoder.state==='configured')return;
 if(decoder&&decoder.state!=='closed')decoder.close();
-decoder=new VideoDecoder({output:onFrame,error:e=>{state.textContent='Decoder: '+e.message;decoder=null;cfgKey='';needKey=true;requestKeyframe()}});
+activeCodec=hevc?'hevc':'h264';
+decoder=new VideoDecoder({output:onFrame,error:e=>{state.textContent='Decoder: '+e.message;decoder=null;cfgKey='';needKey=true;if(activeCodec==='hevc')fallbackToH264('HEVC decoding failed: '+e.message);else requestKeyframe()}});
 decoder.configure({codec,description:avcC,optimizeForLatency:true});cfgKey=key;needKey=true}
 function onFrame(frame){if(pendingFrame)pendingFrame.close();pendingFrame=frame;if(!paintHandle)paintHandle=requestAnimationFrame(paint)}
 function paint(){paintHandle=0;const f=pendingFrame;pendingFrame=null;if(!f)return;try{const w=f.displayWidth,h=f.displayHeight;if(screenCanvas.width!==w||screenCanvas.height!==h){screenCanvas.width=w;screenCanvas.height=h}if(Math.abs(frameAspect-w/h)>.001){frameAspect=w/h;ratio=frameAspect;fit()}screenCtx.drawImage(f,0,0);drawnFrames++}finally{f.close()}}
@@ -121,7 +139,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden&&streamAbor
 function notice(text){const n=document.querySelector('#notice');n.textContent=text;n.hidden=false;n.onclick=()=>n.hidden=true}
 async function start(){let mode='minimal';for(;;){try{const r=await fetch('/settings',{headers});if(r.ok){const d=await r.json();mode=d.inject||'minimal';targetFPS=d.settings.fps;streamWidth=d.settings.width;break}}catch(e){}await sleep(500)}
 if(mode==='full'){let ok=false;try{ok=!!window.VideoDecoder&&(await VideoDecoder.isConfigSupported({codec:'avc1.64002a'})).supported}catch(e){}
-if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('#qualityName').textContent='Video bitrate';document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();return}
+if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('#qualityName').textContent='Video bitrate';document.querySelector('#codecLabel').hidden=false;document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();return}
 notice('WebCodecs is unavailable here (it needs HTTPS and iOS 16.4 or newer), so the picture falls back to JPEG screen capture. The Mac needs Screen Recording permission for that. Tap to dismiss.')}
 getSettings().catch(()=>{});drawFrames()}
 reset();start();

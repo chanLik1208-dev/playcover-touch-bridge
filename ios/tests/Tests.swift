@@ -1,0 +1,431 @@
+// PlayTouch iOS client tests (macOS command line, no XCTest). They compile the app's Core/*.swift directly.
+//
+//   sh ios/tests/run_ios_tests.sh
+//
+// 1. unit:    PacketParser framing, Annex-B -> AVCC, Link parsing, TouchQueue / FingerTable / ContentRect
+// 2. codec:   real VideoToolbox H.264 + HEVC encode -> FrameTap packet format -> parser -> VideoAssembler -> decode
+// 3. live:    (arguments: full <https url> | minimal <http url>) the real PlayTouchAPI / StreamReceiver / PlaySession
+//             against host.py (ios/tests/live_host.py) relaying the real FrameTap output.
+import Foundation
+import CoreMedia
+import CoreVideo
+import VideoToolbox
+import CoreGraphics
+
+var failures = 0
+func check(_ cond: @autoclosure () -> Bool, _ msg: String) {
+    if cond() { print("ok:   \(msg)") } else { failures += 1; print("FAIL: \(msg)") }
+}
+
+// MARK: - helpers
+
+func packetBytes(type: UInt8, pts: UInt64, payload: Data) -> Data {
+    var d = Data()
+    var len = UInt32(9 + payload.count).bigEndian
+    withUnsafeBytes(of: &len) { d.append(contentsOf: $0) }
+    d.append(type)
+    var p = pts.bigEndian
+    withUnsafeBytes(of: &p) { d.append(contentsOf: $0) }
+    d.append(payload)
+    return d
+}
+
+/// 解碼 CMSampleBuffer，回傳每張畫面中心點的 (R,G,B,寬)
+final class FrameDecoder {
+    private var session: VTDecompressionSession?
+    private var format: CMVideoFormatDescription?
+    private(set) var frames: [(r: Int, g: Int, b: Int, w: Int)] = []
+    private let lock = NSLock()
+
+    func decode(_ sb: CMSampleBuffer) {
+        guard let fd = CMSampleBufferGetFormatDescription(sb) else { return }
+        if session == nil || (format != nil && !CMFormatDescriptionEqual(fd, otherFormatDescription: format!)) {
+            if let s = session { VTDecompressionSessionWaitForAsynchronousFrames(s); VTDecompressionSessionInvalidate(s) }
+            var s: VTDecompressionSession?
+            let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            VTDecompressionSessionCreate(allocator: nil, formatDescription: fd, decoderSpecification: nil,
+                                         imageBufferAttributes: attrs as CFDictionary, outputCallback: nil, decompressionSessionOut: &s)
+            session = s
+            format = fd
+        }
+        guard let session else { return }
+        VTDecompressionSessionDecodeFrame(session, sampleBuffer: sb, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
+            guard status == noErr, let image else { return }
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image), bpr = CVPixelBufferGetBytesPerRow(image)
+            guard let base = CVPixelBufferGetBaseAddress(image) else { return }
+            let px = base.advanced(by: (h / 2) * bpr + (w / 2) * 4).assumingMemoryBound(to: UInt8.self)
+            self.lock.lock(); self.frames.append((Int(px[2]), Int(px[1]), Int(px[0]), w)); self.lock.unlock()
+        }
+    }
+
+    func finish() {
+        if let s = session { VTDecompressionSessionWaitForAsynchronousFrames(s); VTDecompressionSessionInvalidate(s) }
+        session = nil
+    }
+
+    var snapshot: [(r: Int, g: Int, b: Int, w: Int)] { lock.lock(); defer { lock.unlock() }; return frames }
+}
+
+func sawColours(_ f: [(r: Int, g: Int, b: Int, w: Int)]) -> (r: Bool, g: Bool, b: Bool) {
+    (f.contains { $0.r > 200 && $0.g < 70 && $0.b < 70 }, f.contains { $0.g > 200 && $0.r < 70 && $0.b < 70 }, f.contains { $0.b > 200 && $0.r < 70 && $0.g < 70 })
+}
+
+// MARK: - 1. unit
+
+func unitTests() {
+    print("== unit ==")
+    // PacketParser
+    let a = packetBytes(type: 0, pts: 0, payload: Data([1, 0, 0, 0, 1, 0x67, 1, 2]))
+    let b = packetBytes(type: 1, pts: 0x0102030405060708, payload: Data(repeating: 7, count: 500))
+    let c = packetBytes(type: 3, pts: 0, payload: Data())          // keepalive (長度 9)
+    let stream = a + b + c
+    var parser = PacketParser()
+    var got = try! parser.feed(stream)
+    check(got.count == 3 && got[0].type == 0 && got[1].type == 1 && got[2].type == 3, "parses 3 packets from one buffer")
+    check(got[1].pts == 0x0102030405060708 && got[1].payload.count == 500 && got[2].payload.isEmpty, "pts big-endian, payload length, empty keepalive payload")
+    parser = PacketParser()
+    got = []
+    for byte in stream { got += try! parser.feed(Data([byte])) }
+    check(got.count == 3 && got[0].payload == Data([1, 0, 0, 0, 1, 0x67, 1, 2]), "byte-by-byte feed gives the same packets")
+    parser = PacketParser()
+    got = try! parser.feed(stream.prefix(20)) + parser.feed(stream.dropFirst(20))
+    check(got.count == 3 && parser.pendingBytes == 0, "split mid-packet then rest")
+    var big = PacketParser()
+    var total = 0
+    for _ in 0..<300 { total += try! big.feed(packetBytes(type: 2, pts: 1, payload: Data(repeating: 9, count: 1000))).count }
+    check(total == 300 && big.pendingBytes == 0, "many packets, buffer compacts")
+    var bad = PacketParser()
+    do { _ = try bad.feed(Data([0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8])); check(false, "length 8 rejected") } catch { check(error as? PacketError == .badLength(8), "length < 9 rejected") }
+    bad = PacketParser()
+    do { _ = try bad.feed(Data([0x00, 0x7A, 0x12, 0x01, 1])); check(false, "huge length rejected") } catch { check(true, "length > 8,000,000 rejected") }
+
+    // Annex-B
+    let sc4 = Data([0, 0, 0, 1]), sc3 = Data([0, 0, 1])
+    let n1 = Data([0x67, 1, 2, 3]), n2 = Data([0x68, 9]), n3 = Data([0x65, 0, 5, 6])
+    let annex = sc4 + n1 + sc4 + n2 + sc3 + n3
+    check(H264.splitAnnexB(annex) == [n1, n2, n3], "splitAnnexB handles 4- and 3-byte start codes")
+    let avcc = H264.toAVCC(annex)
+    var expect = Data()
+    for n in [n1, n2, n3] { var l = UInt32(n.count).bigEndian; withUnsafeBytes(of: &l) { expect.append(contentsOf: $0) }; expect.append(n) }
+    check(avcc == expect, "toAVCC = 4-byte big-endian lengths + NAL bytes")
+    check(H264.toAVCC(Data()).isEmpty && H264.splitAnnexB(Data([1, 2, 3])).isEmpty, "empty / no start code input")
+    check(H264.splitAnnexB(sc4 + Data([0x41, 0, 0, 0x80])) == [Data([0x41, 0, 0, 0x80])], "trailing zero bytes inside a NAL are kept")
+    check(VideoConfig.parse(Data([1, 0, 0, 0, 1, 0x67]))?.codec == .h264 && VideoConfig.parse(Data([2, 0, 0, 0, 1, 0x40]))?.codec == .hevc
+          && VideoConfig.parse(Data([0, 0, 0, 1, 0x67]))?.codec == .h264 && VideoConfig.parse(Data([0, 0, 0, 1, 0x67]))?.annexB.count == 5, "config codec byte: 1 = h264, 2 = hevc, legacy (0x00 start) = h264")
+
+    // Link
+    let l = Link.parse("  https://192.168.1.5:19470/#0123456789abcdef  \n")
+    check(l == Link(scheme: "https", host: "192.168.1.5", port: 19470, token: "0123456789abcdef"), "Link.parse https with fragment token")
+    check(Link.parse("http://10.0.0.2/#abcdefgh12")?.port == 19470, "default port 19470")
+    check(Link.parse("https://192.168.1.5:19470/") == nil && Link.parse("ftp://x/#abcdefgh12") == nil && Link.parse("hello") == nil && Link.parse("https://h:19470/#short") == nil, "rejects missing token / bad scheme / junk")
+    check(l?.baseURL.absoluteString == "https://192.168.1.5:19470", "baseURL")
+
+    // TouchQueue / FingerTable / ContentRect
+    var q = TouchQueue()
+    q.push(.init(id: 0, phase: "down", x: 0.1, y: 0.1))
+    q.push(.init(id: 0, phase: "move", x: 0.2, y: 0.2)); q.push(.init(id: 0, phase: "move", x: 0.3, y: 0.3))
+    q.push(.init(id: 1, phase: "move", x: 0.5, y: 0.5)); q.push(.init(id: 0, phase: "move", x: 0.4, y: 0.4))
+    check(q.items.count == 4 && q.items[1].x == 0.3, "moves of the same finger coalesce only when adjacent")
+    q.push(.init(id: 0, phase: "up", x: 0.4, y: 0.4))
+    check(q.take(2).count == 2 && q.take(32).count == 3 && q.isEmpty, "take() batches")
+    var table = FingerTable<Int>()
+    let ids = (100..<110).map { table.allocate($0) }
+    check(ids == (0..<10).map { Optional($0) } && table.allocate(200) == nil, "10 stable ids 0..9, 11th finger refused")
+    table.release(103); table.release(105)
+    check(table.allocate(300) == 3 && table.allocate(301) == 5 && table.id(for: 100) == 0, "lowest free id is reused, others unchanged")
+    let r = ContentRect.fit(aspect: 16.0 / 9.0, in: CGRect(x: 0, y: 0, width: 2622, height: 1206))
+    check(abs(r.height - 1206) < 0.01 && abs(r.width - 1206 * 16 / 9) < 0.01 && abs(r.midX - 1311) < 0.01, "aspect-fit letterbox (pillarbox) rect")
+    let p = ContentRect.normalize(CGPoint(x: r.minX + r.width / 4, y: r.minY + r.height * 0.75), in: r)
+    check(p.x == 0.25 && p.y == 0.75, "touch maps through the content rect")
+    check(ContentRect.normalize(CGPoint(x: -50, y: 5000), in: r) == (0, 1), "positions clamp to 0..1")
+}
+
+// MARK: - 2. codec round trip with real VideoToolbox output
+
+final class RealEncoder {
+    var packets: [Data] = []   // FrameTap-format packets (length-prefixed)
+    private var session: VTCompressionSession?
+    private let codec: VideoCodec
+    private var annexParams = Data()
+
+    init(codec: VideoCodec, width: Int = 640, height: Int = 360) {
+        self.codec = codec
+        let type: CMVideoCodecType = codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: type, encoderSpecification: nil, imageBufferAttributes: nil,
+                                   compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+        guard let session else { fatalError("no encoder") }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 10 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
+    }
+
+    func run(frames: Int) {
+        guard let session else { return }
+        let colours: [(UInt8, UInt8, UInt8)] = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+        for i in 0..<frames {
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA, nil, &pb)
+            guard let pb else { continue }
+            CVPixelBufferLockBaseAddress(pb, [])
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let c = colours[(i / 5) % 3]
+            for px in 0..<(640 * 360) { base[px * 4] = c.2; base[px * 4 + 1] = c.1; base[px * 4 + 2] = c.0; base[px * 4 + 3] = 255 }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: CMTime(value: Int64(i) * 16667, timescale: 1_000_000),
+                                            duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [self] status, _, sb in
+                guard status == noErr, let sb else { return }
+                emit(sb, pts: UInt64(i) * 16667)
+            }
+        }
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+    }
+
+    private func emit(_ sb: CMSampleBuffer, pts: UInt64) {
+        var key = true
+        if let att = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false), CFArrayGetCount(att) > 0 {
+            let d = unsafeBitCast(CFArrayGetValueAtIndex(att, 0), to: CFDictionary.self) as NSDictionary
+            key = !((d[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
+        }
+        guard let fd = CMSampleBufferGetFormatDescription(sb), let bb = CMSampleBufferGetDataBuffer(sb) else { return }
+        let total = CMBlockBufferGetDataLength(bb)
+        var raw = Data(count: total)
+        raw.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: total, destination: $0.baseAddress!) }
+        // AVCC -> Annex-B（FrameTap.m 的 ftOutput 做的事）
+        var annex = Data(), off = 0
+        while off + 4 <= total {
+            let n = Int(raw[off]) << 24 | Int(raw[off + 1]) << 16 | Int(raw[off + 2]) << 8 | Int(raw[off + 3])
+            off += 4
+            if n == 0 || off + n > total { break }
+            annex.append(contentsOf: [0, 0, 0, 1]); annex.append(raw[off..<(off + n)])
+            off += n
+        }
+        if key {
+            var params = Data([codec.rawValue])
+            var count = 0
+            var ptr: UnsafePointer<UInt8>?; var size = 0
+            if codec == .hevc { CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil) }
+            else { CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil) }
+            for i in 0..<count {
+                if codec == .hevc { CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) }
+                else { CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) }
+                params.append(contentsOf: [0, 0, 0, 1]); params.append(ptr!, count: size)
+            }
+            annexParams = params
+            packets.append(packetBytes(type: 0, pts: pts, payload: params))
+        }
+        packets.append(packetBytes(type: key ? 1 : 2, pts: pts, payload: annex))
+    }
+
+    var config: Data { annexParams }
+}
+
+func codecTests() -> [String: Data] {
+    var configs: [String: Data] = [:]
+    for codec in [VideoCodec.h264, .hevc] {
+        print("== codec round trip: \(codec.name) (VideoToolbox encode -> FrameTap packets -> parser -> assembler -> decode) ==")
+        let enc = RealEncoder(codec: codec)
+        enc.run(frames: 40)
+        configs[codec.name] = enc.config
+        let wire = enc.packets.reduce(Data(), +)
+        // 以不規則大小切塊，模擬 TCP
+        var parser = PacketParser()
+        let assembler = VideoAssembler()
+        let decoder = FrameDecoder()
+        var samples = 0, formats = 0, keyReq = 0, nalTypes = Set<Int>()
+        assembler.onSample = { sb in samples += 1; decoder.decode(sb) }
+        assembler.onFormat = { _ in formats += 1 }
+        assembler.onNeedKeyframe = { keyReq += 1 }
+        var offset = 0, chunk = 1
+        var packetCount = 0
+        while offset < wire.count {
+            let end = min(wire.count, offset + chunk)
+            for p in try! parser.feed(wire[offset..<end]) {
+                packetCount += 1
+                if p.kind == .key || p.kind == .delta {
+                    for n in H264.splitAnnexB(p.payload) { nalTypes.insert(codec == .hevc ? H264.hevcNalType(n) : H264.nalType(n)) }
+                }
+                assembler.handle(p)
+            }
+            offset = end
+            chunk = chunk % 1700 + 37
+        }
+        decoder.finish()
+        let frames = decoder.snapshot
+        let cols = sawColours(frames)
+        check(packetCount == enc.packets.count && parser.pendingBytes == 0, "\(codec.name): all \(packetCount) packets parsed from irregular chunks")
+        check(formats >= 1 && VideoConfig.parse(enc.config)?.codec == codec, "\(codec.name): config gives a CMVideoFormatDescription (codec id byte \(codec.rawValue))")
+        check(samples == 40 && keyReq == 0, "\(codec.name): 40 samples enqueued, no keyframe request (got \(samples))")
+        check(frames.count == 40 && frames.allSatisfy { $0.w == 640 }, "\(codec.name): decoder produced \(frames.count) frames of width 640")
+        check(cols.r && cols.g && cols.b, "\(codec.name): red, green, blue decode with correct channels")
+        if codec == .hevc { check((nalTypes.contains(19) || nalTypes.contains(20)) && nalTypes.contains(1), "hevc: IDR + slice NAL types \(nalTypes.sorted())") }
+        else { check(nalTypes.contains(5) && nalTypes.contains(1), "h264: IDR(5) + slice(1) NAL types \(nalTypes.sorted())") }
+
+        // delta before first key is dropped (late joiner), config change forces a new key
+        let late = VideoAssembler()
+        var lateSamples = 0
+        late.onSample = { _ in lateSamples += 1 }
+        var lp = PacketParser()
+        let idxFirstDelta = enc.packets.firstIndex { $0[4] == 2 }!
+        late.handle(try! lp.feed(enc.packets[0]).first!)    // config
+        for pk in enc.packets[idxFirstDelta..<(idxFirstDelta + 2)] { late.handle(try! lp.feed(pk).first!) }
+        check(lateSamples == 0, "\(codec.name): delta frames before the first keyframe are dropped")
+        let notReady = VideoAssembler()
+        var asked = 0
+        notReady.onNeedKeyframe = { asked += 1 }
+        notReady.isReady = { false }
+        var np = PacketParser()
+        for pk in enc.packets.prefix(4) { for p in try! np.feed(pk) { notReady.handle(p) } }
+        check(asked >= 1, "\(codec.name): display not ready -> delta dropped and keyframe requested")
+    }
+    // 舊格式（沒有 codec byte）的 H.264 config 仍可解析
+    if let h = configs["h264"] {
+        let legacy = Data(h.dropFirst())
+        check(H264.formatDescription(fromConfig: legacy)?.0 == .h264, "legacy H.264 config without codec byte still parses")
+    }
+    return configs
+}
+
+// MARK: - 3. live (host.py + real FrameTap)
+
+@MainActor
+func liveFull(_ urlText: String) async {
+    print("== live full: \(urlText) ==")
+    guard let link = Link.parse(urlText) else { check(false, "link parses"); return }
+    let pins = MemoryPinStore()
+    let api = PlayTouchAPI(link: link, pins: pins)
+
+    // 沒有 pin → 第一次連線記住；之後相同
+    let s = try? await api.settings()
+    check(s?.inject == "full", "GET /settings over self-signed HTTPS says inject=full")
+    let pin = pins.pin(for: link.endpoint)
+    check(pin?.count == 64, "TOFU: certificate SHA-256 fingerprint remembered on first connect")
+    let again = try? await api.settings()
+    check(again != nil && pins.pin(for: link.endpoint) == pin, "second connection accepted with the pinned fingerprint")
+
+    // 錯的指紋 → 拒絕
+    let wrong = MemoryPinStore(); wrong.pins[link.endpoint] = String(repeating: "ab", count: 32)
+    let api2 = PlayTouchAPI(link: link, pins: wrong)
+    do { _ = try await api2.settings(); check(false, "wrong pin must fail") } catch { check((error as? APIError) == nil ? false : { if case .pinMismatch = error as! APIError { return true }; return false }(), "wrong pinned fingerprint is refused (pinMismatch)") }
+    api2.invalidate()
+    // 錯的 token → unauthorized
+    var badLink = link; badLink.token = String(repeating: "f", count: 64)
+    let api3 = PlayTouchAPI(link: badLink, pins: pins)
+    do { _ = try await api3.settings(); check(false, "wrong token must fail") } catch { check({ if case .unauthorized = error as! APIError { return true }; return false }(), "wrong token -> unauthorized") }
+    api3.invalidate()
+
+    // PlaySession：模式偵測、串流、解碼、觸控
+    let session = PlaySession(link: link, pins: pins)
+    let decoder = FrameDecoder()
+    let box = LiveBox()
+    session.onSample = { sb in box.lock.lock(); box.samples += 1; box.lock.unlock(); decoder.decode(sb) }
+    session.onMode = { box.mode = $0 == .full ? "full" : "minimal" }
+    session.onAspect = { box.aspect = $0 }
+    session.onFatal = { box.fatal = $0 }
+    session.onStatus = { box.status = $0 }
+    session.start()
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    check(box.mode == "full" && box.fatal == nil, "PlaySession detects full mode (status: \(box.status))")
+    check(box.samples > 60, "PlaySession received \(box.samples) video samples in ~3 s")
+    check(abs(box.aspect - 16.0 / 9.0) < 0.02, "aspect from the stream format description (\(box.aspect))")
+    let h264frames = decoder.snapshot
+    let c1 = sawColours(h264frames)
+    check(c1.r && c1.g && c1.b, "live H.264 frames decode to red/green/blue (\(h264frames.count) frames)")
+
+    // 觸控：三指，down / move(合併) / up，之後檢查 host 收到的順序
+    session.touch(.init(id: 0, phase: "down", x: 0.1, y: 0.2)); session.touch(.init(id: 3, phase: "down", x: 0.9, y: 0.8))
+    session.flushTouches()
+    try? await Task.sleep(nanoseconds: 300_000_000)
+    for i in 1...5 { session.touch(.init(id: 0, phase: "move", x: 0.1 + Double(i) * 0.01, y: 0.2)) }
+    session.flushTouches()
+    try? await Task.sleep(nanoseconds: 300_000_000)
+    session.touch(.init(id: 0, phase: "up", x: 0.15, y: 0.2)); session.touch(.init(id: 3, phase: "cancel", x: 0.9, y: 0.8))
+    session.flushTouches()
+    try? await Task.sleep(nanoseconds: 1_200_000_000)   // 也讓 keepalive/status 輪詢跑過
+    check(session.fingerCount == 0, "no fingers left after up/cancel")
+
+    // codec 切換：POST /settings → 新 config + 關鍵幀
+    let before = box.samples
+    var st = (try? await session.refreshSettings())!
+    check(st.codec == "h264", "settings report codec h264 by default")
+    st.codec = "hevc"
+    do { try await session.apply(st); check(session.settings?.codec == "hevc", "POST /settings codec=hevc accepted") } catch { check(false, "apply hevc: \(error)") }
+    try? await Task.sleep(nanoseconds: 2_500_000_000)
+    check(box.samples > before + 40, "video keeps flowing after switching to HEVC (\(box.samples - before) more samples)")
+    let allFrames = decoder.snapshot
+    let c2 = sawColours(Array(allFrames.dropFirst(h264frames.count + 5)))
+    check(c2.r && c2.g && c2.b, "frames after the switch (HEVC) decode to red/green/blue")
+    st.codec = "h264"
+    try? await session.apply(st)
+    try? await Task.sleep(nanoseconds: 1_500_000_000)
+    let b2 = box.samples
+    try? await Task.sleep(nanoseconds: 700_000_000)
+    check(box.samples > b2 + 20, "video flows after switching back to H.264")
+    do { var badSt = st; badSt.codec = "av1"; try await session.apply(badSt); check(false, "av1 must be rejected") } catch { check(true, "codec av1 rejected by the host") }
+
+    // 背景：pause 會放開並停串流
+    await session.pause()
+    let b3 = box.samples
+    try? await Task.sleep(nanoseconds: 800_000_000)
+    check(box.samples <= b3 + 2, "stream stops after pause()")
+    await session.shutdown()
+    decoder.finish()
+}
+
+final class LiveBox: @unchecked Sendable {
+    let lock = NSLock()
+    var samples = 0
+    var mode = ""
+    var aspect = 0.0
+    var fatal: String?
+    var status = ""
+    var images = 0
+}
+
+@MainActor
+func liveMinimal(_ urlText: String) async {
+    print("== live minimal: \(urlText) ==")
+    guard let link = Link.parse(urlText) else { check(false, "link parses"); return }
+    let session = PlaySession(link: link, pins: MemoryPinStore())
+    let box = LiveBox()
+    session.onMode = { box.mode = $0 == .full ? "full" : "minimal" }
+    session.onImage = { img in box.images += 1; box.aspect = Double(img.width) / Double(img.height) }
+    session.onFatal = { box.fatal = $0 }
+    session.start()
+    try? await Task.sleep(nanoseconds: 2_500_000_000)
+    check(box.mode == "minimal" && box.fatal == nil, "PlaySession detects minimal mode over plain HTTP")
+    check(box.images >= 2, "JPEG long-poll delivered \(box.images) distinct frames")
+    check(abs(box.aspect - 16.0 / 9.0) < 0.02, "aspect from JPEG size (\(box.aspect))")
+    session.touch(.init(id: 1, phase: "down", x: 0.5, y: 0.5)); session.touch(.init(id: 1, phase: "up", x: 0.5, y: 0.5))
+    session.flushTouches()
+    try? await Task.sleep(nanoseconds: 600_000_000)
+    await session.shutdown()
+}
+
+// MARK: - main
+
+@main
+struct Main {
+    static func main() async {
+        let args = CommandLine.arguments
+        if args.count >= 3 && args[1] == "live-full" {
+            await liveFull(args[2])
+        } else if args.count >= 3 && args[1] == "live-minimal" {
+            await liveMinimal(args[2])
+        } else if args.count >= 3 && args[1] == "dump-configs" {
+            // 把真實的 VideoToolbox config 封包寫成 JSON，給 node 驗證 index.html 的 hvcC 建構
+            unitTests()
+            let configs = codecTests()
+            let json = try! JSONSerialization.data(withJSONObject: configs.mapValues { Array($0) })
+            try! json.write(to: URL(fileURLWithPath: args[2]))
+            print("wrote \(args[2])")
+        } else {
+            unitTests()
+            _ = codecTests()
+        }
+        print(failures == 0 ? "RESULT: PASS" : "RESULT: FAIL (\(failures))")
+        exit(failures == 0 ? 0 : 1)
+    }
+}
