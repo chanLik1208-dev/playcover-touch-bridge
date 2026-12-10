@@ -3,12 +3,14 @@ import SwiftUI
 @MainActor
 final class ConnectModel: ObservableObject {
     @Published var hasSaved = false
+    @Published var hasPaired = false
     @Published var message: String?
     @Published var busy = false
     var onConnect: (String) -> Void = { _ in }
     var onScan: () -> Void = {}
     var onUnlock: () -> Void = {}
     var onForget: () -> Void = {}
+    var onOpenLibrary: () -> Void = {}
 }
 
 struct ConnectView: View {
@@ -23,6 +25,10 @@ struct ConnectView: View {
                     Text("PlayTouch").font(.largeTitle.bold())
                     Text("Control a PlayCover game on your Mac from this iPhone, over the same Wi-Fi.")
                         .font(.callout).foregroundStyle(.secondary)
+                    if !model.hasPaired {
+                        Text("To see your PlayCover games here, run \"python3 daemon.py --pair\" on the Mac and scan the QR code once.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     if let m = model.message {
                         Text(m).font(.footnote).foregroundStyle(.orange).padding(.top, 6)
                     }
@@ -30,6 +36,13 @@ struct ConnectView: View {
                 .frame(maxWidth: 260, alignment: .leading)
 
                 VStack(alignment: .leading, spacing: 14) {
+                    if model.hasPaired {
+                        Button { model.onOpenLibrary() } label: {
+                            Label("Open game library", systemImage: "square.grid.2x2.fill").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.busy)
+                        Divider()
+                    }
                     if model.hasSaved {
                         Button { model.onUnlock() } label: {
                             Label("Reconnect with Face ID", systemImage: "faceid").frame(maxWidth: .infinity)
@@ -37,7 +50,7 @@ struct ConnectView: View {
                         .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.busy)
                         Divider()
                     }
-                    if model.hasSaved {
+                    if model.hasSaved || model.hasPaired {
                         Button { model.onScan() } label: {
                             Label("Scan QR code", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
                         }
@@ -60,7 +73,7 @@ struct ConnectView: View {
                     Button("Connect") { model.onConnect(text) }
                         .buttonStyle(.bordered).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
 
-                    if model.hasSaved {
+                    if model.hasSaved || model.hasPaired {
                         Button("Forget saved connection", role: .destructive) { confirmForget = true }
                             .font(.footnote)
                     }

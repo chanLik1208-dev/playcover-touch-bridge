@@ -39,3 +39,40 @@
 "The server certificate changed since the first connection. Forget the saved connection and scan the QR code again if you trust this host." = "伺服器憑證和第一次連線時不同。如果你信任這台主機，請先忘記已儲存的連線，再重新掃描 QR code。";
 "The host rejected the token or address. Scan the latest QR code." = "主機拒絕了這個 token 或位址。請掃描最新的 QR code。";
 "Unexpected reply from the host." = "主機回覆了無法理解的內容。";
+
+/* 配對 / 遊戲庫 */
+"To see your PlayCover games here, run \"python3 daemon.py --pair\" on the Mac and scan the QR code once." = "想在這裡看到 PlayCover 裡的遊戲：在 Mac 上執行「python3 daemon.py --pair」，再掃描一次 QR code 就好。";
+"Open game library" = "開啟遊戲庫";
+"Unlock the saved pairing with your Mac" = "解鎖已配對的 Mac";
+"The Mac no longer accepts this pairing. Scan the pairing QR code again." = "Mac 不再接受這個配對（密碼可能被重設了）。請重新掃描配對 QR code。";
+"Too many failed attempts. Wait a minute and try again." = "失敗次數太多，已被暫時鎖定。請等一分鐘再試。";
+"Cannot reach the PlayTouch daemon on the Mac. Is it running, and are you on the same Wi-Fi?" = "連不到 Mac 上的 PlayTouch 常駐程式。它有在執行嗎？手機和 Mac 在同一個 Wi-Fi 嗎？";
+"Game library" = "遊戲庫";
+"No games found" = "找不到遊戲";
+"Install a game in PlayCover on the Mac, then pull down to refresh." = "請先在 Mac 的 PlayCover 裡安裝遊戲，再下拉重新整理。";
+"Starting %@…" = "正在啟動 %@…";
+"The first start can take up to a minute." = "第一次啟動可能要等一分鐘左右。";
+"Forget this Mac? You will need to scan the pairing QR code again." = "要忘記這台 Mac 嗎？之後需要重新掃描配對 QR code。";
+"Refresh" = "重新整理";
+"More" = "更多";
+"Connect with a link or QR code" = "用連結或 QR code 連線";
+"Forget this Mac" = "忘記這台 Mac";
+"Running" = "執行中";
+"Video" = "畫面模式";
+"Simple (screen capture)" = "簡易（螢幕錄製）";
+"Full (native video)" = "完整（遊戲原生畫面）";
+"Hide the game window on the Mac" = "隱藏 Mac 上的遊戲視窗";
+"Full mode needs no Screen Recording permission. Your choices are remembered for this game." = "完整模式不需要螢幕錄製權限。你的選擇會記住，下次同一個遊戲沿用。";
+"Simple mode needs the Screen Recording permission on the Mac. Your choices are remembered for this game." = "簡易模式需要在 Mac 上開啟螢幕錄製權限。你的選擇會記住，下次同一個遊戲沿用。";
+"Starting this will close %@ first." = "啟動這個遊戲會先關閉 %@。";
+"Continue" = "繼續";
+"Start" = "開始";
+"Restart game" = "重新啟動遊戲";
+"Changing the video mode or window setting restarts the game." = "更改畫面模式或視窗設定會重新啟動遊戲。";
+
+/* 遊玩中 */
+"Back to game library" = "回到遊戲庫";
+"End game" = "結束遊戲";
+"End the game on the Mac?" = "要結束 Mac 上的遊戲嗎？";
+"The game is closed on the Mac and unsaved progress may be lost." = "Mac 上的遊戲會被關閉，尚未儲存的進度可能會遺失。";
+"Ending the game…" = "正在結束遊戲…";

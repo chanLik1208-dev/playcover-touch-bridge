@@ -51,6 +51,8 @@ struct HostStatus: Decodable {
 enum APIError: LocalizedError {
     case pinMismatch
     case unauthorized
+    case pairRejected       // daemon 不認得這個配對密碼（被重設了）
+    case rateLimited        // daemon 的失敗登入鎖定
     case http(Int, String)
     case badResponse
 
@@ -60,6 +62,10 @@ enum APIError: LocalizedError {
             return NSLocalizedString("The server certificate changed since the first connection. Forget the saved connection and scan the QR code again if you trust this host.", comment: "")
         case .unauthorized:
             return NSLocalizedString("The host rejected the token or address. Scan the latest QR code.", comment: "")
+        case .pairRejected:
+            return NSLocalizedString("The Mac no longer accepts this pairing. Scan the pairing QR code again.", comment: "")
+        case .rateLimited:
+            return NSLocalizedString("Too many failed attempts. Wait a minute and try again.", comment: "")
         case .http(let code, let message):
             return message.isEmpty ? "HTTP \(code)" : message
         case .badResponse:
@@ -70,7 +76,7 @@ enum APIError: LocalizedError {
     /// 重試也沒用的錯誤
     var isFatal: Bool {
         switch self {
-        case .pinMismatch, .unauthorized: return true
+        case .pinMismatch, .unauthorized, .pairRejected: return true
         default: return false
         }
     }

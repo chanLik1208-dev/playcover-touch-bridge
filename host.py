@@ -557,6 +557,8 @@ def main():
         stream_settings = validate_settings(json.loads((BUILD / 'stream-settings.json').read_text()))
     except (OSError, ValueError):
         stream_settings = DEFAULT_SETTINGS.copy()
+    if FULL and os.environ.get('PLAYTOUCH_CODEC') in CODECS:   # set by daemon.py: the codec chosen in the app for this start
+        stream_settings = {**stream_settings, 'codec': os.environ['PLAYTOUCH_CODEC']}
     session = BUILD / 'session.json'
     if session.exists():
         TOKEN = json.loads(session.read_text())['token']

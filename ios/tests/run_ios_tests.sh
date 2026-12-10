@@ -5,6 +5,7 @@
 #   3. live: the real FrameTap.m (Metal, Annex-B packets) behind the real host.py (HTTPS, self-signed cert, TLS pinning),
 #      driven by PlayTouchAPI / StreamReceiver / PlaySession from the app's Core sources; also the JPEG (minimal) path.
 # 3b. remote keyboard: PlaySession.sendText / status.keyboard against a fake game text field behind the real host.py; index.html kbDiff via node.
+# 4: daemon.py + DaemonAPI (library client): tests/daemon_test.py.
 # Uses private ports 19482 (FrameTap), 19483 (HTTPS), 19484 (HTTP) so a running bridge is not disturbed.
 set -e
 cd "$(dirname "$0")/../.."
@@ -62,4 +63,6 @@ if mn:
     check([e['phase'] for r in mn if r['op'] == 'touch' for e in r['events']] == ['down', 'up'], 'minimal: touch down/up reached host')
 sys.exit(0 if ok else 1)
 PY
+# 4. daemon.py (game library) with a fake PlayCover folder + fake host.py, plus the Swift DaemonAPI against it (private ports 19495/19496, temp dirs)
+python3 tests/daemon_test.py --swift build/ios_tests || status=1
 exit $status

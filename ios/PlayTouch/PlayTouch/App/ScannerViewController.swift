@@ -1,10 +1,12 @@
 import UIKit
 import AVFoundation
 
-/// 掃 host.py / PlayCover 顯示的 QR code。掃到文字就交給 onResult（由呼叫端決定是不是有效連線）。
+/// 掃 daemon.py --pair（配對）或 host.py（單一遊戲）顯示的 QR code。掃到文字就交給 onResult（由呼叫端決定是不是有效連線）。
 final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onResult: ((String) -> Void)?
     var onCancel: (() -> Void)?
+    /// 哪些 QR 內容算數（預設：host.py 的單一遊戲連結）。不算的就繼續掃。
+    var accepts: (String) -> Bool = { Link.parse($0) != nil }
     private let session = AVCaptureSession()
     private var preview: AVCaptureVideoPreviewLayer?
     private let hint = UILabel()
@@ -91,7 +93,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
 
     func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
         guard !done, let text = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue,
-              Link.parse(text) != nil else { return }   // 不是連線的 QR 就繼續掃
+              accepts(text) else { return }   // 不是連線的 QR 就繼續掃
         done = true
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         onResult?(text)

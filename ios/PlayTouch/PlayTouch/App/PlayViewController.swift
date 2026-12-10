@@ -7,6 +7,7 @@ final class PlayViewController: UIViewController {
     var onExit: ((String?) -> Void)?
 
     private let session: PlaySession
+    private let daemon: DaemonAPI?   // 從遊戲庫進來時才有：可以「結束遊戲」
     private let video = VideoView()
     private let surface = TouchSurface()
     private let handle = UIButton(type: .system)
@@ -21,7 +22,8 @@ final class PlayViewController: UIViewController {
     private var exited = false
     private var settingCodec = false
 
-    init(link: Link, pins: PinStore) {
+    init(link: Link, pins: PinStore, daemon: DaemonAPI? = nil) {
+        self.daemon = daemon
         session = PlaySession(link: link, pins: pins)
         super.init(nibName: nil, bundle: nil)
     }
@@ -143,14 +145,20 @@ final class PlayViewController: UIViewController {
             b.addAction(UIAction { _ in action() }, for: .touchUpInside)
             return b
         }
-        let stack = UIStackView(arrangedSubviews: [
+        var rows: [UIView] = [
             statusLabel,
             button(NSLocalizedString("Release touches", comment: "")) { [weak self] in Task { await self?.session.releaseAll() } },
             button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
             codecCaption, codecControl,
-            button(NSLocalizedString("Disconnect", comment: ""), destructive: true) { [weak self] in self?.leave(nil) },
-            button(NSLocalizedString("Hide", comment: "")) { [weak self] in self?.togglePanel() },
-        ])
+        ]
+        if daemon != nil {   // 從遊戲庫進來：回遊戲庫（遊戲繼續跑）或結束遊戲
+            rows.append(button(NSLocalizedString("Back to game library", comment: "")) { [weak self] in self?.leave(nil) })
+            rows.append(button(NSLocalizedString("End game", comment: ""), destructive: true) { [weak self] in self?.confirmEndGame() })
+        } else {
+            rows.append(button(NSLocalizedString("Disconnect", comment: ""), destructive: true) { [weak self] in self?.leave(nil) })
+        }
+        rows.append(button(NSLocalizedString("Hide", comment: "")) { [weak self] in self?.togglePanel() })
+        let stack = UIStackView(arrangedSubviews: rows)
         stack.axis = .vertical
         stack.spacing = 8
         stack.alignment = .fill
@@ -205,6 +213,28 @@ final class PlayViewController: UIViewController {
         Task {
             await session.pause()
             session.start()
+        }
+    }
+
+    /// 結束遊戲：請 Mac 上的 daemon 停掉 host.py 並關掉遊戲，然後回遊戲庫。
+    private func confirmEndGame() {
+        let alert = UIAlertController(title: NSLocalizedString("End the game on the Mac?", comment: ""),
+                                      message: NSLocalizedString("The game is closed on the Mac and unsaved progress may be lost.", comment: ""), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel))
+        alert.addAction(UIAlertAction(title: NSLocalizedString("End game", comment: ""), style: .destructive) { [weak self] _ in self?.endGame() })
+        present(alert, animated: true)
+    }
+
+    private func endGame() {
+        guard let daemon, !exited else { return }
+        statusLabel.text = NSLocalizedString("Ending the game…", comment: "")
+        Task {
+            do {
+                try await daemon.stop()
+                leave(nil)
+            } catch {
+                statusLabel.text = error.localizedDescription   // 沒關成功就留在畫面上，讓使用者再試
+            }
         }
     }
 

@@ -141,6 +141,7 @@ func unitTests() {
     check(p.x == 0.25 && p.y == 0.75, "touch maps through the content rect")
     check(ContentRect.normalize(CGPoint(x: -50, y: 5000), in: r) == (0, 1), "positions clamp to 0..1")
     textTests()
+    daemonTests()
 }
 
 // 文字 diff（和 index.html 的 kbDiff 用同一組向量，見 ios/tests/textdiff_check.mjs）
@@ -463,6 +464,102 @@ func liveMinimal(_ urlText: String) async {
     await session.shutdown()
 }
 
+// MARK: - daemon (library) client
+
+/// Core/Daemon.swift：配對連結、清單 / session 解碼、選項的儲存。不需要網路。
+func daemonTests() {
+    print("== daemon ==")
+    let secret = "0123456789abcdef0123456789abcdef"
+    // PairLink
+    let p = PairLink.parse("  https://192.168.1.5:19469/#pair=\(secret) \n")
+    check(p == PairLink(host: "192.168.1.5", port: 19469, secret: secret), "PairLink.parse with fragment secret")
+    check(PairLink.parse("https://10.0.0.2/#pair=\(secret)")?.port == 19469, "default pairing port 19469")
+    check(PairLink.parse("https://10.0.0.2:19469/#\(secret)") == nil && PairLink.parse("http://10.0.0.2:19469/#pair=\(secret)") == nil
+          && PairLink.parse("https://10.0.0.2:19469/#pair=short") == nil && PairLink.parse("https://10.0.0.2:19469/") == nil && PairLink.parse("junk") == nil,
+          "PairLink rejects a bare token, http, short secret, no fragment, junk")
+    check(Link.parse("https://192.168.1.5:19469/#pair=\(secret)") == nil && PairLink.parse("https://192.168.1.5:19470/#\(secret)") == nil,
+          "host.py links and pairing links never parse as each other")
+    check(p?.baseURL.absoluteString == "https://192.168.1.5:19469" && p?.endpoint == "192.168.1.5:19469", "PairLink baseURL / endpoint")
+    let stored = try! JSONEncoder().encode(p!)                       // what the Keychain item holds
+    check(try! JSONDecoder().decode(PairLink.self, from: stored) == p, "PairLink survives the Keychain JSON round trip")
+    check(p?.resolve("/icon/com.a.b")?.absoluteString == "https://192.168.1.5:19469/icon/com.a.b"
+          && p?.resolve("https://evil.example/icon/x") == nil && p?.resolve("http://192.168.1.5:19469/icon/x") == nil && p?.resolve("https://192.168.1.5:1/icon/x") == nil,
+          "icon URLs resolve against the daemon only")
+
+    // GameInfo
+    let list = Data(#"[{"bundleId":"com.a.b","name":"Alpha","version":"1.0","iconURL":"/icon/com.a.b"},{"bundleId":"com.c.d","name":"","extra":1}]"#.utf8)
+    let games = try! JSONDecoder().decode([GameInfo].self, from: list)
+    check(games.count == 2 && games[0] == GameInfo(bundleId: "com.a.b", name: "Alpha", version: "1.0", iconURL: "/icon/com.a.b") && games[0].id == "com.a.b", "GameInfo decodes the /games shape")
+    check(games[1].name == "com.c.d" && games[1].version == "" && games[1].iconURL == nil, "missing / empty fields fall back (name = bundle id)")
+    check((try? JSONDecoder().decode([GameInfo].self, from: Data(#"[{"name":"x"}]"#.utf8))) == nil, "an entry without bundleId is an error")
+
+    // GameSession
+    let off = try! JSONDecoder().decode(GameSession.self, from: Data(#"{"running":false,"starting":false}"#.utf8))
+    check(off == GameSession.none && off.link == nil, "GameSession: not running")
+    let tok = String(repeating: "ab", count: 32)
+    let on = try! JSONDecoder().decode(GameSession.self, from: Data(#"{"running":true,"starting":false,"bundleId":"com.a.b","name":"Alpha","url":"https://192.168.1.5:19470/#\#(tok)","token":"\#(tok)","inject":"full","headless":true,"codec":"hevc","adopted":false,"reused":true}"#.utf8))
+    check(on.running && on.bundleId == "com.a.b" && on.inject == "full" && on.headless == true && on.codec == "hevc" && on.reused == true, "GameSession: running fields")
+    check(on.link == Link(scheme: "https", host: "192.168.1.5", port: 19470, token: tok), "GameSession.link = the host.py Link")
+    let odd = try! JSONDecoder().decode(GameSession.self, from: Data(#"{"running":true,"url":"not a url","headless":null}"#.utf8))
+    check(odd.running && odd.link == nil && odd.headless == nil, "bad url / null headless do not break decoding")
+
+    // StartOptions + per-game memory
+    let o = StartOptions(inject: "full", headless: false, codec: "hevc")
+    let json = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(o)) as! [String: Any]
+    check(Set(json.keys) == ["inject", "headless", "codec"] && json["inject"] as? String == "full" && json["headless"] as? Bool == false, "StartOptions JSON keys match daemon.py's /start")
+    check(StartOptions(inject: "weird", headless: true, codec: "av1").normalized() == .standard, "unknown inject / codec fall back to the defaults")
+    let suite = "playtouch.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = GameOptionsStore(defaults: defaults)
+    check(store.options(for: "com.a.b") == .standard, "no saved options -> defaults")
+    store.save(o, for: "com.a.b")
+    store.save(StartOptions(inject: "minimal", headless: true, codec: "h264"), for: "com.c.d")
+    check(GameOptionsStore(defaults: defaults).options(for: "com.a.b") == o && store.options(for: "com.c.d").inject == "minimal", "options are remembered per game (also by a new store instance)")
+    defaults.set(Data("garbage".utf8), forKey: "gameOptions.v1")
+    check(store.options(for: "com.a.b") == .standard, "corrupt stored options -> defaults")
+}
+
+/// daemon.py（tests/daemon_test.py 起的，假 PlayCover 資料夾 + 假 host）上的 DaemonAPI：整條 啟動 / 結束 流程。
+@MainActor
+func liveDaemon(_ urlText: String) async {
+    print("== live daemon: \(urlText) ==")
+    guard let pair = PairLink.parse(urlText) else { check(false, "pair link parses"); return }
+    let pins = MemoryPinStore()
+    let api = DaemonAPI(pair: pair, pins: pins)
+    let games = try? await api.games()
+    check(games?.map(\.bundleId) == ["com.example.fake", "com.example.other"] && games?.first?.name == "Fake Game", "GET /games over self-signed HTTPS")
+    check(pins.pin(for: pair.endpoint)?.count == 64, "TOFU: daemon certificate fingerprint remembered")
+    if let game = games?.first, let data = try? await api.icon(game) {
+        check(data.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), "icon is a PNG")
+    } else { check(false, "icon download") }
+    let idle = try? await api.currentSession()
+    check(idle == GameSession.none, "no session at first")
+    if let game = games?.first {
+        let started = try? await api.start(game, options: StartOptions(inject: "minimal", headless: true, codec: "h264"))
+        check(started?.running == true && started?.bundleId == game.bundleId && started?.link?.scheme == "http" && started?.link?.token.count == 64, "start returns a session with a usable Link")
+        let current = try? await api.currentSession()
+        check(current?.token == started?.token, "GET /session sees it")
+        let reused = try? await api.start(game, options: StartOptions(inject: "minimal", headless: false, codec: "hevc"))
+        check(reused?.reused == true && reused?.token == started?.token, "start again with the same video mode reuses the session")
+        do { try await api.stop() } catch { check(false, "stop: \(error)") }
+        let after = try? await api.currentSession()
+        check(after?.running == false, "stop ends the session")
+        do { _ = try await api.start(GameInfo(bundleId: "com.nope", name: "x"), options: .standard); check(false, "unknown game must fail") }
+        catch { check({ if case .http(404, _) = error as! APIError { return true }; return false }(), "unknown game -> http 404") }
+    }
+    let wrong = DaemonAPI(pair: PairLink(host: pair.host, port: pair.port, secret: String(repeating: "e", count: 64)), pins: pins)
+    do { _ = try await wrong.games(); check(false, "wrong secret must fail") }
+    catch { check({ if case .pairRejected = error as! APIError { return true }; return false }(), "wrong pairing secret -> pairRejected") }
+    wrong.invalidate()
+    let badPin = MemoryPinStore(); badPin.pins[pair.endpoint] = String(repeating: "ab", count: 32)
+    let pinned = DaemonAPI(pair: pair, pins: badPin)
+    do { _ = try await pinned.games(); check(false, "wrong pin must fail") }
+    catch { check({ if case .pinMismatch = error as! APIError { return true }; return false }(), "wrong pinned certificate -> pinMismatch") }
+    pinned.invalidate()
+    api.invalidate()
+}
+
 // MARK: - main
 
 @main
@@ -471,6 +568,8 @@ struct Main {
         let args = CommandLine.arguments
         if args.count >= 3 && args[1] == "live-full" {
             await liveFull(args[2])
+        } else if args.count >= 3 && args[1] == "live-daemon" {
+            await liveDaemon(args[2])
         } else if args.count >= 3 && args[1] == "live-minimal" {
             await liveMinimal(args[2])
         } else if args.count >= 3 && args[1] == "dump-configs" {

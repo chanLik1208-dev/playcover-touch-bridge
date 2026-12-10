@@ -45,14 +45,14 @@ final class KeychainPinStore: PinStore {
     }
 }
 
-/// 連線資訊（含 token）：Keychain 項目，存取控制為 .biometryCurrentSet（沒有生物辨識時退回 .userPresence）。
-/// 臉部資料變動後項目會失效，這時要重新掃 QR。
-enum LinkStore {
-    private static let service = "local.playtouch.remote.link"
-    private static let account = "saved"
+/// 連線資訊 / 配對密碼：Keychain 項目，存取控制為 .biometryCurrentSet（沒有生物辨識時退回 .userPresence）。
+/// 臉部資料變動後項目會失效，這時要重新掃 QR。同一個 service 下用不同 account 放不同的項目。
+struct SecureStore<Value: Codable> {
+    private static var service: String { "local.playtouch.remote.link" }
+    let account: String
 
-    private static var baseQuery: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    private var baseQuery: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service, kSecAttrAccount as String: account]
     }
 
     static var biometryAvailable: Bool {
@@ -61,7 +61,7 @@ enum LinkStore {
     }
 
     /// 不會跳出驗證畫面
-    static func hasSaved() -> Bool {
+    func hasSaved() -> Bool {
         let ctx = LAContext()
         ctx.interactionNotAllowed = true
         var q = baseQuery
@@ -71,25 +71,25 @@ enum LinkStore {
         return s == errSecSuccess || s == errSecInteractionNotAllowed
     }
 
-    static func save(_ link: Link) throws {
+    func save(_ value: Value) throws {
         forget()
-        let flags: SecAccessControlCreateFlags = biometryAvailable ? .biometryCurrentSet : .userPresence
+        let flags: SecAccessControlCreateFlags = Self.biometryAvailable ? .biometryCurrentSet : .userPresence
         var err: Unmanaged<CFError>?
         guard let ac = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, flags, &err) else {
             throw KeychainError.status(errSecParam)
         }
         var q = baseQuery
-        q[kSecValueData as String] = try JSONEncoder().encode(link)
+        q[kSecValueData as String] = try JSONEncoder().encode(value)
         q[kSecAttrAccessControl as String] = ac
         let s = SecItemAdd(q as CFDictionary, nil)
         if s != errSecSuccess { throw KeychainError.status(s) }
     }
 
     /// 先用 LocalAuthentication 驗證（Face ID），再用同一個 context 讀 Keychain，只會問一次。
-    static func unlock(reason: String) async throws -> Link {
+    func unlock(reason: String) async throws -> Value {
         let ctx = LAContext()
         ctx.localizedCancelTitle = NSLocalizedString("Cancel", comment: "")
-        let policy: LAPolicy = biometryAvailable ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
+        let policy: LAPolicy = Self.biometryAvailable ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
         do {
             try await ctx.evaluatePolicy(policy, localizedReason: reason)
         } catch let e as LAError where e.code == .userCancel || e.code == .systemCancel || e.code == .appCancel {
@@ -101,12 +101,31 @@ enum LinkStore {
         q[kSecUseAuthenticationContext as String] = ctx
         var out: CFTypeRef?
         let s = SecItemCopyMatching(q as CFDictionary, &out)
-        if s == errSecSuccess, let d = out as? Data, let link = try? JSONDecoder().decode(Link.self, from: d) { return link }
+        if s == errSecSuccess, let d = out as? Data, let value = try? JSONDecoder().decode(Value.self, from: d) { return value }
         if s == errSecItemNotFound || s == errSecAuthFailed { throw KeychainError.noBiometry }
         throw KeychainError.status(s)
     }
 
-    static func forget() {
+    func forget() {
         SecItemDelete(baseQuery as CFDictionary)
     }
+}
+
+/// 單一遊戲的連線（手動貼網址 / 掃 host.py 的 QR）。Account 沿用舊版的 "saved"，已存的資料照常讀得到。
+enum LinkStore {
+    private static let store = SecureStore<Link>(account: "saved")
+    static var biometryAvailable: Bool { SecureStore<Link>.biometryAvailable }
+    static func hasSaved() -> Bool { store.hasSaved() }
+    static func save(_ link: Link) throws { try store.save(link) }
+    static func unlock(reason: String) async throws -> Link { try await store.unlock(reason: reason) }
+    static func forget() { store.forget() }
+}
+
+/// Mac 上 daemon 的位址 + 配對密碼（遊戲庫用）。
+enum PairStore {
+    private static let store = SecureStore<PairLink>(account: "pair")
+    static func hasSaved() -> Bool { store.hasSaved() }
+    static func save(_ pair: PairLink) throws { try store.save(pair) }
+    static func unlock(reason: String) async throws -> PairLink { try await store.unlock(reason: reason) }
+    static func forget() { store.forget() }
 }
