@@ -153,7 +153,7 @@ def build_dylib():
             command += ['-framework', name]
         subprocess.run(command + [str(ROOT / name) for name in sources] + ['-o', str(dylib)], check=True)
         subprocess.run(['codesign', '--force', '--sign', '-', str(dylib)], check=True)
-    RUNTIME.mkdir(exist_ok=True)
+    RUNTIME.mkdir(parents=True, exist_ok=True)
     shutil.copy2(dylib, RUNTIME / dylib.name)
 
 
