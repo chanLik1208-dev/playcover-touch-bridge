@@ -5,6 +5,8 @@ PLAYTOUCH_INJECT selects what is injected into the game process (one switch for 
   minimal (default)  TouchBridge.dylib only: touch input. Video = ScreenCaptureKit helper (Capture.swift, JPEG).
   full               TouchBridgeFull.dylib = touch + FrameTap (native H.264 frames from the game's own Metal output,
                      no Screen Recording permission). Served over HTTPS because WebCodecs needs a secure context.
+PLAYTOUCH_HEADLESS (default 1, full mode only): Headless.m makes the game window invisible on the Mac (alpha 0, no
+Dock icon / Cmd-Tab entry, no mouse capture) while the game keeps rendering. PLAYTOUCH_HEADLESS=0 shows it normally.
 """
 import hmac
 import http.server
@@ -39,6 +41,8 @@ if INJECT not in ('minimal', 'full'):
 FULL = INJECT == 'full'
 DYLIB_NAME = 'TouchBridgeFull.dylib' if FULL else 'TouchBridge.dylib'
 TLS = FULL and os.environ.get('PLAYTOUCH_TLS', '1') != '0'
+HEADLESS_ASKED = os.environ.get('PLAYTOUCH_HEADLESS', '1').strip() != '0'
+HEADLESS = FULL and HEADLESS_ASKED   # only meaningful in full mode: it lives in TouchBridgeFull.dylib
 SCHEME = 'https' if TLS else 'http'
 TOKEN = ''
 native_lock = threading.Lock()
@@ -136,7 +140,7 @@ def native(req):
 
 def build_dylib():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-    sources = ['TouchBridge.m'] + (['FrameTap.m'] if FULL else [])
+    sources = ['TouchBridge.m'] + (['FrameTap.m', 'Headless.m'] if FULL else [])
     dylib = BUILD / DYLIB_NAME
     newest = max((ROOT / name).stat().st_mtime for name in sources)
     if not dylib.exists() or dylib.stat().st_mtime < newest:
@@ -521,6 +525,10 @@ def main():
     APP = pick_app()
     LAN_IP = os.environ.get('PLAYTOUCH_HOST') or lan_ip()
     print('注入模式：' + ('full（觸控 + 原生畫面輸出，不需要螢幕錄製權限）' if FULL else 'minimal（只有觸控）'), flush=True)
+    if HEADLESS:
+        print('無頭模式：遊戲視窗在 Mac 上不可見（透明、不進 Dock / Cmd-Tab），遊戲照常全速渲染。要看到視窗請設 PLAYTOUCH_HEADLESS=0。', flush=True)
+    elif 'PLAYTOUCH_HEADLESS' in os.environ and HEADLESS_ASKED:
+        print('注意：無頭模式（PLAYTOUCH_HEADLESS）需要 full 模式，請改用 PLAYTOUCH_INJECT=full。目前照常執行，遊戲視窗會正常顯示。', flush=True)
     build()
     try:
         stream_settings = validate_settings(json.loads((BUILD / 'stream-settings.json').read_text()))
@@ -540,7 +548,7 @@ def main():
         TOKEN = secrets.token_hex(32)
         session.write_text(json.dumps({'token': TOKEN}))
         session.chmod(0o600)
-        env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN}
+        env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN, 'PLAYTOUCH_HEADLESS': '1' if HEADLESS else '0'}
         game_log = open(BUILD / 'game.log', 'ab')
         subprocess.Popen([str(APP)], env=env, stdout=game_log, stderr=game_log, start_new_session=True)
         for _ in range(120):

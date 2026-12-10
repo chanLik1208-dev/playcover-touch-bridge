@@ -89,7 +89,7 @@ One switch decides what is loaded into the game process (and therefore how video
 | Value | Injected dylib | Video | Extra permission |
 | --- | --- | --- | --- |
 | `minimal` (default) | `TouchBridge.dylib`: touch input only, no `sendEvent:` hook | ScreenCaptureKit helper (`Capture.swift`), JPEG | Screen Recording |
-| `full` | `TouchBridgeFull.dylib` = touch + `FrameTap.m` | H.264 taken from the game's own Metal output, decoded by WebCodecs on the phone | none |
+| `full` | `TouchBridgeFull.dylib` = touch + `FrameTap.m` + `Headless.m` | H.264 taken from the game's own Metal output, decoded by WebCodecs on the phone | none |
 
 ```sh
 PLAYTOUCH_INJECT=full ./Start.command
@@ -99,7 +99,43 @@ The two dylibs are separate builds, so in `minimal` mode no FrameTap code is loa
 
 **Full mode details.** `FrameTap.m` swizzles `-[CAMetalLayer nextDrawable]`, `presentDrawable:*` / `commit` on the concrete command buffer class and `present*` on the drawable class. It adds one scale/convert pass to the game's own command buffer and hands the result to a VideoToolbox H.264 encoder. It only works while a phone is watching, never blocks the render thread (frames are dropped instead), and sets `framebufferOnly = NO` on the layer while streaming (restored afterwards; this can cost some GPU time). The stream is served at `/stream` (token header required) and settings map to encoder fps, max width and bitrate (quality 20-90 = 2-9 Mbit/s); the touch-marker option does not apply. WebCodecs only exists in secure contexts, so full mode serves HTTPS with a self-signed certificate (`PLAYTOUCH_TLS=0` turns that off, but then Safari has no `VideoDecoder`). The first visit needs "Show Details > visit this website" in Safari. If the browser has no WebCodecs, the page shows a notice and falls back to the JPEG capture helper.
 
-Tests: `sh tests/run_frametap_test.sh` (FrameTap + encoder + packet format, no game needed) and `python3 tests/host_relay_test.py` (host relay with a fake game).
+### Headless (full mode): game window invisible on the Mac
+
+`PLAYTOUCH_HEADLESS` (default `1`, only meaningful with `PLAYTOUCH_INJECT=full`; `PLAYTOUCH_HEADLESS=0` shows the window normally):
+
+```sh
+PLAYTOUCH_INJECT=full ./Start.command        # headless
+PLAYTOUCH_HEADLESS=0 PLAYTOUCH_INJECT=full ./Start.command   # window visible as before
+```
+
+`Headless.m` is compiled into `TouchBridgeFull.dylib` only (behind `PLAYTOUCH_FULL`) and starts only when `PLAYTOUCH_TOKEN` is set **and** `PLAYTOUCH_HEADLESS=1` is in the game's environment (host.py sets it). In `minimal` mode host.py prints a note (only if you set the variable yourself) and carries on normally.
+
+What it does, in the game process (AppKit is reached through `objc_msgSend`, because UIKit-on-Mac code cannot import it):
+
+- every `NSWindow`: `alphaValue = 0`, `ignoresMouseEvents`, no shadow, excluded from the Window menu, `collectionBehavior = transient | ignoresCycle | fullScreenNone | canJoinAllSpaces`, `canHide = NO`, `hidesOnDeactivate = NO`, window level 101;
+- `NSApp` activation policy `accessory`: no Dock icon, no Cmd-Tab entry (menu bar disappears too);
+- one `NSProcessInfo` activity (`UserInitiated | LatencyCritical`) for the whole session: no App Nap, no timer coalescing;
+- re-applied to new windows *before* they are ordered in (swizzle of `-[NSWindow orderWindow:relativeTo:]`, so there is no flash), on become-key/main/update notifications, and every second.
+
+It never minimizes, hides the app or calls `orderOut:`, because then the window really is "not visible" and iOS games pause rendering.
+
+**Why level 101 and alpha 0.** Measured with `sh tests/run_headless_test.sh matrix` (60 Hz display, Metal layer drawn from a display link, another process's opaque window on top): `alphaValue` 0 and 0.01 behave the same, and an alpha 0 window still counts as visible to `occlusionState`. What flips it to "not visible" is another app's opaque window covering it at the same level (0% visible samples, regardless of alpha). From `NSStatusWindowLevel` (25) upward nothing can cover it, so it stays visible (100% of samples). Hence level 101 (popup-menu level; mouse events pass through anyway) and alpha 0.
+
+**Measured results** (MacBook Air M5, macOS 27.2.1, 3 s windows, display 60 Hz):
+
+| Check | Result |
+| --- | --- |
+| `kCGWindowAlpha` of the window in `CGWindowListCopyWindowInfo` | 0.00 (still listed as on-screen, layer 101, invisible); never above 0 while being ordered in (polled every ~1 ms) |
+| `occlusionState` visible, alone / with another process's opaque window on top | 100% / 100% (without level 101: 100% / 0%) |
+| Display-link callbacks, drawables presented | 60.0-60.3 / s each (visible control window: 60.0-60.3 / s) |
+| FrameTap H.264 packets while headless | 60.0-60.3 / s |
+| Real Mac Catalyst process (`tests/catalyst_probe.m`, dylib injected like host.py does) | window alpha 0.00 layer 101; activation policy `Foreground` -> `UIElement`; display link 60/s every second; `UIApplication` stays `active`, `UIScene` stays `foregroundActive`, no background notification, also with another process's opaque window on top and with Finder in front |
+
+How UIKit behaves: in these tests occlusion did **not** change the UIScene state or the display-link rate, even for a plain visible window with another process's opaque window placed over it, so on this macOS version the iOS "backgrounded" pause is not triggered by occlusion; the level 101 / activity measures are protection against it, not something that was seen to fail. The probe is started directly (like host.py starts the game), not through LaunchServices; activation behaviour of a game started some other way, a Space/Stage Manager switch, display sleep and a lock screen were not tested. Display sleep or a lock screen will most likely stall the game (not verified): keep the display awake while streaming, for example with `caffeinate -d`.
+
+Not in scope: the window cannot be used with the mouse any more (that is the point; use the phone), and anything that needs a visible window on the Mac (first-run dialogs, logins) needs `PLAYTOUCH_HEADLESS=0` once.
+
+Tests: `sh tests/run_frametap_test.sh` (FrameTap + encoder + packet format, no game needed), `python3 tests/host_relay_test.py` (host relay with a fake game), `sh tests/run_headless_test.sh` (headless routine + FrameTap on a macOS Metal window, with and without another process's window on top; `matrix` prints the experiment table; briefly shows a visible control window) and `sh tests/run_headless_catalyst_test.sh [inactive]` (the same dylib injected into a real Mac Catalyst probe app; `inactive` temporarily puts Finder in front and restores your front app).
 
 ## Limits and measured results
 
