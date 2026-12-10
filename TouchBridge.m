@@ -9,8 +9,12 @@
 // Loaded only for this launch. The installed game and PlayTools stay unchanged.
 static NSMutableDictionary *contacts;
 static NSString *secret;
-static NSUInteger delivered, maxDelivered;
 static NSTimeInterval lastInput;
+
+#ifdef PLAYTOUCH_FULL
+// Diagnostics only (deliveredEvents / maxSimultaneousTouches). Compiled into TouchBridgeFull.dylib only,
+// so the minimal build does not swizzle -[UIApplication sendEvent:] at all.
+static NSUInteger delivered, maxDelivered;
 static void (*originalSendEvent)(id, SEL, UIEvent *);
 
 static void observeEvent(id self, SEL cmd, UIEvent *event) {
@@ -24,6 +28,7 @@ static void observeEvent(id self, SEL cmd, UIEvent *event) {
     }
     originalSendEvent(self, cmd, event);
 }
+#endif
 
 static UIWindow *gameWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -89,7 +94,12 @@ static NSDictionary *handle(NSDictionary *req) {
     }
     NSMutableArray *points = [NSMutableArray array];
     for (NSNumber *cid in contacts) [points addObject:@{@"id":cid, @"touchId":contacts[cid][@"tid"], @"point":contacts[cid][@"point"]}];
-    return @{@"ok":@YES, @"pid":@(getpid()), @"windowReady":@(w != nil), @"width":@(w.bounds.size.width), @"height":@(w.bounds.size.height), @"active":points, @"deliveredEvents":@(delivered), @"maxSimultaneousTouches":@(maxDelivered)};
+    NSMutableDictionary *reply = [@{@"ok":@YES, @"pid":@(getpid()), @"windowReady":@(w != nil), @"width":@(w.bounds.size.width), @"height":@(w.bounds.size.height), @"active":points} mutableCopy];
+#ifdef PLAYTOUCH_FULL
+    reply[@"deliveredEvents"] = @(delivered);
+    reply[@"maxSimultaneousTouches"] = @(maxDelivered);
+#endif
+    return reply;
 }
 
 __attribute__((constructor)) static void startBridge(void) {
@@ -98,9 +108,11 @@ __attribute__((constructor)) static void startBridge(void) {
     secret = [[NSString alloc] initWithUTF8String:value];
     dispatch_async(dispatch_get_main_queue(), ^{
         contacts = [NSMutableDictionary dictionary];
+#ifdef PLAYTOUCH_FULL
         Method method = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
         originalSendEvent = (void *)method_getImplementation(method);
         method_setImplementation(method, (IMP)observeEvent);
+#endif
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
             if (contacts.count && NSProcessInfo.processInfo.systemUptime - lastInput > 3) releaseAll();
         }];

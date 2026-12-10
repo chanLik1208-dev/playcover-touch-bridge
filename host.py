@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""LAN video + independent native touch contacts for a PlayCover game, driven from iPhone Safari. No dependencies."""
+"""LAN video + independent native touch contacts for a PlayCover game, driven from iPhone Safari. No dependencies.
+
+PLAYTOUCH_INJECT selects what is injected into the game process (one switch for input AND video):
+  minimal (default)  TouchBridge.dylib only: touch input. Video = ScreenCaptureKit helper (Capture.swift, JPEG).
+  full               TouchBridgeFull.dylib = touch + FrameTap (native H.264 frames from the game's own Metal output,
+                     no Screen Recording permission). Served over HTTPS because WebCodecs needs a secure context.
+"""
 import hmac
 import http.server
 import json
@@ -9,6 +15,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -25,6 +32,14 @@ APP = None   # 由 pick_app() 決定：PLAYTOUCH_APP=<bundle id>，或 PlayCover
 LAN_IP = '127.0.0.1'
 PORT = 19470
 NATIVE_PORT = 19471
+VIDEO_PORT = 19472   # FrameTap stream inside the game (full mode)
+INJECT = os.environ.get('PLAYTOUCH_INJECT', 'minimal').strip().lower()
+if INJECT not in ('minimal', 'full'):
+    raise SystemExit('PLAYTOUCH_INJECT 只能是 minimal 或 full')
+FULL = INJECT == 'full'
+DYLIB_NAME = 'TouchBridgeFull.dylib' if FULL else 'TouchBridge.dylib'
+TLS = FULL and os.environ.get('PLAYTOUCH_TLS', '1') != '0'
+SCHEME = 'https' if TLS else 'http'
 TOKEN = ''
 native_lock = threading.Lock()
 frames = threading.Condition()
@@ -38,7 +53,11 @@ applied_settings = {}
 settings_lock = threading.Lock()
 capture_command_lock = threading.Lock()
 capture_process = None
+capture_started = False
+capture_start_lock = threading.Lock()
+startup_status = {}
 frame_times = deque(maxlen=120)
+KEEPALIVE = struct.pack('!IBQ', 9, 3, 0)   # packet type 3: sent to idle viewers so dead sockets are noticed
 
 
 def validate_settings(value):
@@ -72,18 +91,33 @@ def show_contacts(status):
         pass
 
 
+def native_params(settings):
+    # Full mode: fps -> encoder fps cap, width -> max output width, quality (20-90) -> bitrate 2-9 Mbit/s.
+    return {'fps': settings['fps'], 'maxWidth': settings['width'], 'bitrate': settings['quality'] * 100000}
+
+
+def save_settings(wanted):
+    temporary = BUILD / 'stream-settings.tmp'
+    temporary.write_text(json.dumps(wanted))
+    temporary.replace(BUILD / 'stream-settings.json')
+
+
 def apply_settings(value):
-    global stream_settings
+    global stream_settings, applied_settings
     wanted = validate_settings(value)
+    if FULL:
+        with settings_lock:
+            stream.send(native_params(wanted))
+            stream_settings = applied_settings = wanted
+            save_settings(wanted)
+        return wanted
     with settings_lock:
         send_capture({'type': 'settings', 'settings': wanted})
         with frames:
             if not frames.wait_for(lambda: applied_settings == wanted or bool(capture_error), timeout=6) or applied_settings != wanted:
                 raise ValueError('Settings have not been applied yet. Try again after the picture appears.')
             stream_settings = wanted
-        temporary = BUILD / 'stream-settings.tmp'
-        temporary.write_text(json.dumps(wanted))
-        temporary.replace(BUILD / 'stream-settings.json')
+        save_settings(wanted)
     return wanted
 
 
@@ -100,20 +134,184 @@ def native(req):
     return result
 
 
-def build():
-    BUILD.mkdir(exist_ok=True)
+def build_dylib():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-    dylib = BUILD / 'TouchBridge.dylib'
-    if not dylib.exists() or dylib.stat().st_mtime < (ROOT / 'TouchBridge.m').stat().st_mtime:
-        subprocess.run(['xcrun', 'clang', '-dynamiclib', '-fobjc-arc', '-target', 'arm64-apple-ios15.0-macabi', '-isysroot', sdk,
-                        '-iframework', sdk + '/System/iOSSupport/System/Library/Frameworks', '-framework', 'UIKit', '-framework', 'Foundation',
-                        str(ROOT / 'TouchBridge.m'), '-o', str(dylib)], check=True)
+    sources = ['TouchBridge.m'] + (['FrameTap.m'] if FULL else [])
+    dylib = BUILD / DYLIB_NAME
+    newest = max((ROOT / name).stat().st_mtime for name in sources)
+    if not dylib.exists() or dylib.stat().st_mtime < newest:
+        frameworks = ['UIKit', 'Foundation'] + (['Metal', 'QuartzCore', 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'IOSurface'] if FULL else [])
+        command = ['xcrun', 'clang', '-dynamiclib', '-fobjc-arc', '-target', 'arm64-apple-ios15.0-macabi', '-isysroot', sdk,
+                   '-iframework', sdk + '/System/iOSSupport/System/Library/Frameworks']
+        if FULL:
+            command.append('-DPLAYTOUCH_FULL')   # also enables the sendEvent: diagnostics in TouchBridge.m
+        for name in frameworks:
+            command += ['-framework', name]
+        subprocess.run(command + [str(ROOT / name) for name in sources] + ['-o', str(dylib)], check=True)
         subprocess.run(['codesign', '--force', '--sign', '-', str(dylib)], check=True)
+    RUNTIME.mkdir(exist_ok=True)
+    shutil.copy2(dylib, RUNTIME / dylib.name)
+
+
+def build_capture():
     capture = BUILD / 'capture'
     if not capture.exists() or capture.stat().st_mtime < (ROOT / 'Capture.swift').stat().st_mtime:
         subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-O', '-target', 'arm64-apple-macos14.0', str(ROOT / 'Capture.swift'), '-o', str(capture)], check=True)
-    RUNTIME.mkdir(exist_ok=True)
-    shutil.copy2(dylib, RUNTIME / dylib.name)
+
+
+def build():
+    BUILD.mkdir(exist_ok=True)
+    build_dylib()
+    if not FULL:
+        build_capture()
+
+
+def start_screen_capture():
+    # Minimal mode always; full mode only if a browser asks for the JPEG fallback (needs Screen Recording permission).
+    global capture_started
+    with capture_start_lock:
+        if capture_started:
+            return
+        capture_started = True
+    build_capture()
+    threading.Thread(target=capture_video, args=(startup_status,), daemon=True).start()
+
+
+def ensure_cert():
+    cert, key, marker = BUILD / 'tls.crt', BUILD / 'tls.key', BUILD / 'tls.ip'
+    if not (cert.exists() and key.exists() and marker.exists() and marker.read_text() == LAN_IP):
+        subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '825', '-subj', '/CN=PlayTouch',
+                        '-addext', f'subjectAltName=IP:{LAN_IP},IP:127.0.0.1', '-keyout', str(key), '-out', str(cert)],
+                       check=True, capture_output=True)
+        key.chmod(0o600)
+        marker.write_text(LAN_IP)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return context
+
+
+class Viewer:
+    """One browser watching /stream: a bounded packet queue that always restarts at a keyframe."""
+    MAX_BYTES = 2_000_000
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.items = deque()
+        self.size = 0
+        self.need_key = True
+
+    def push(self, ptype, packet):
+        overflow = False
+        with self.cond:
+            if ptype == 2 and self.need_key:
+                return False
+            if ptype == 1:
+                self.need_key = False
+            self.items.append(packet)
+            self.size += len(packet)
+            if self.size > self.MAX_BYTES:   # browser too slow: drop everything and wait for a fresh keyframe
+                self.items.clear()
+                self.size = 0
+                self.need_key = overflow = True
+            self.cond.notify()
+        return overflow
+
+    def get(self, timeout):
+        with self.cond:
+            if not self.items:
+                self.cond.wait(timeout)
+            if not self.items:
+                return None
+            packet = self.items.popleft()
+            self.size -= len(packet)
+            return packet
+
+
+class NativeStream:
+    """Client of FrameTap's loopback port inside the game; relays its packets unchanged to browsers."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.send_lock = threading.Lock()
+        self.viewers = set()
+        self.sock = None
+        self.config = None
+        self.error = 'not connected yet'
+        self.count = 0
+        self.times = deque(maxlen=240)
+
+    def send(self, message):
+        with self.send_lock:
+            if self.sock is None:
+                raise OSError('Video stream is not ready yet')
+            self.sock.sendall((json.dumps(message) + '\n').encode())
+
+    def try_send(self, message):
+        try:
+            self.send(message)
+        except OSError:
+            pass
+
+    def add_viewer(self):
+        viewer = Viewer()
+        with self.lock:
+            if self.config:
+                viewer.items.append(self.config)
+                viewer.size = len(self.config)
+            self.viewers.add(viewer)
+        self.try_send({'active': True, 'keyframe': True})
+        return viewer
+
+    def remove_viewer(self, viewer):
+        with self.lock:
+            self.viewers.discard(viewer)
+            idle = not self.viewers
+        if idle:
+            self.try_send({'active': False})
+
+    def fps(self):
+        now = time.monotonic()
+        recent = [t for t in list(self.times) if now - t < 2]
+        return round((len(recent) - 1) / (recent[-1] - recent[0]), 1) if len(recent) > 1 else 0
+
+    def run(self):
+        while True:
+            try:
+                with socket.create_connection(('127.0.0.1', VIDEO_PORT), timeout=3) as conn:
+                    conn.settimeout(None)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.sock = conn
+                    conn.sendall((json.dumps({'token': TOKEN}) + '\n').encode())
+                    self.send(native_params(stream_settings))
+                    self.send({'active': bool(self.viewers), 'keyframe': True})
+                    self.error = ''
+                    reader = conn.makefile('rb')
+                    while True:
+                        header = read_exact(reader, 4)
+                        size, = struct.unpack('!I', header)
+                        if not 9 <= size <= 8_000_000:
+                            raise ValueError('Invalid video packet size')
+                        body = read_exact(reader, size)
+                        self.publish(body[0], header + body)
+            except (OSError, EOFError, ValueError) as error:
+                self.error = str(error) or error.__class__.__name__
+            finally:
+                self.sock = None
+            time.sleep(1)
+
+    def publish(self, ptype, packet):
+        if ptype == 0:
+            self.config = packet
+        else:
+            self.count += 1
+            self.times.append(time.monotonic())
+        with self.lock:
+            viewers = list(self.viewers)
+        if any([viewer.push(ptype, packet) for viewer in viewers]):
+            self.try_send({'keyframe': True})
+
+
+stream = NativeStream()
 
 
 def read_exact(stream, count):
@@ -191,7 +389,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
         authenticated = self.valid_token(self.headers.get('X-PlayTouch-Token'))
         if url.path == '/settings' and authenticated:
-            return self.reply(200, {'settings': stream_settings, 'applied': applied_settings})
+            return self.reply(200, {'settings': stream_settings, 'applied': applied_settings, 'inject': INJECT})
+        if url.path == '/stream' and authenticated:
+            return self.relay_stream()
+        if url.path in ('/frame', '/video') and FULL and (authenticated or self.valid_token(parse_qs(url.query).get('token', [''])[0])):
+            start_screen_capture()   # JPEG fallback for browsers without WebCodecs
         if url.path == '/frame' and authenticated:
             try:
                 after = int(parse_qs(url.query).get('after', ['-1'])[0])
@@ -213,11 +415,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if url.path == '/health' and authenticated:
             try:
+                if FULL:
+                    return self.reply(200, {**native({'op': 'status'}), 'inject': INJECT, 'videoFrames': stream.count, 'captureError': stream.error,
+                                            'settings': stream_settings, 'encoderFPS': stream.fps(), 'viewers': len(stream.viewers)})
                 now = time.monotonic()
                 with frames:
                     recent = [t for t in frame_times if now - t < 2]
                 capture_fps = round((len(recent) - 1) / (recent[-1] - recent[0]), 1) if len(recent) > 1 else 0
-                return self.reply(200, {**native({'op': 'status'}), 'videoFrames': frame_number, 'captureError': capture_error, 'settings': stream_settings, 'captureFPS': capture_fps})
+                return self.reply(200, {**native({'op': 'status'}), 'inject': INJECT, 'videoFrames': frame_number, 'captureError': capture_error, 'settings': stream_settings, 'captureFPS': capture_fps})
             except (OSError, ValueError) as error:
                 return self.reply(503, {'error': str(error)})
         if url.path != '/video' or not self.valid_token(parse_qs(url.query).get('token', [''])[0]):
@@ -241,13 +446,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
+    def relay_stream(self):
+        # Long-lived chunked response: each chunk is one FrameTap packet (4-byte length, type, 8-byte pts, payload).
+        if not FULL:
+            return self.reply(404, {'error': 'Native stream needs PLAYTOUCH_INJECT=full'})
+        viewer = stream.add_viewer()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            while True:
+                packet = viewer.get(5) or KEEPALIVE
+                self.wfile.write(b'%x\r\n' % len(packet) + packet + b'\r\n')
+        except OSError:
+            pass
+        finally:
+            stream.remove_viewer(viewer)
+        self.close_connection = True
+
     def do_POST(self):
-        if self.path not in ('/input', '/settings') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
+        if self.path not in ('/input', '/settings', '/keyframe') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
             self.close_connection = True
             return self.reply(403, {'error': 'Unauthorized'})
-        if self.headers.get('Origin') not in (None, f'http://127.0.0.1:{PORT}', f'http://{LAN_IP}:{PORT}'):
+        if self.headers.get('Origin') not in (None, f'{SCHEME}://127.0.0.1:{PORT}', f'{SCHEME}://{LAN_IP}:{PORT}'):
             self.close_connection = True
             return self.reply(403, {'error': 'Invalid origin'})
+        if self.path == '/keyframe':
+            stream.try_send({'keyframe': True})   # browser decoder fell behind and wants a fresh keyframe
+            return self.reply(200, {'ok': True})
         try:
             count = int(self.headers.get('Content-Length', '0'))
             if not 0 < count <= 16000:
@@ -287,9 +517,10 @@ def pick_app():
 
 
 def main():
-    global TOKEN, stream_settings, APP, LAN_IP
+    global TOKEN, stream_settings, APP, LAN_IP, startup_status
     APP = pick_app()
     LAN_IP = os.environ.get('PLAYTOUCH_HOST') or lan_ip()
+    print('注入模式：' + ('full（觸控 + 原生畫面輸出，不需要螢幕錄製權限）' if FULL else 'minimal（只有觸控）'), flush=True)
     build()
     try:
         stream_settings = validate_settings(json.loads((BUILD / 'stream-settings.json').read_text()))
@@ -309,7 +540,7 @@ def main():
         TOKEN = secrets.token_hex(32)
         session.write_text(json.dumps({'token': TOKEN}))
         session.chmod(0o600)
-        env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / 'TouchBridge.dylib'), 'PLAYTOUCH_TOKEN': TOKEN}
+        env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN}
         game_log = open(BUILD / 'game.log', 'ab')
         subprocess.Popen([str(APP)], env=env, stdout=game_log, stderr=game_log, start_new_session=True)
         for _ in range(120):
@@ -324,19 +555,34 @@ def main():
             raise SystemExit('遊戲視窗還沒出現，看 build/game.log。')
     if 'error' in status:
         raise SystemExit(status['error'])
+    tls_context = ensure_cert() if TLS else None
     class Server(http.server.ThreadingHTTPServer):
         def get_request(self):
             connection, address = super().get_request()
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             connection.settimeout(15)
             return connection, address
+
+        def finish_request(self, request, client_address):
+            if tls_context:   # handshake in the worker thread so a stalled client cannot block accept()
+                try:
+                    request = tls_context.wrap_socket(request, server_side=True)
+                except (ssl.SSLError, OSError):
+                    return
+            self.RequestHandlerClass(request, client_address, self)
     server = Server((LAN_IP, PORT), Handler)
     server.daemon_threads = True
-    threading.Thread(target=capture_video, args=(status,), daemon=True).start()
-    url = f'http://{LAN_IP}:{PORT}/#{TOKEN}'
+    startup_status = status
+    if FULL:
+        threading.Thread(target=stream.run, daemon=True).start()
+    else:
+        start_screen_capture()
+    url = f'{SCHEME}://{LAN_IP}:{PORT}/#{TOKEN}'
     print('\n用 iPhone 相機掃這個 QR（同一個 Wi-Fi），或在 Safari 打開下面網址：', flush=True)
     if shutil.which('qrencode'):
         subprocess.run(['qrencode', '-t', 'ansiutf8', url])
+    if TLS:
+        print('（full 模式用自簽憑證的 HTTPS，WebCodecs 需要安全連線：Safari 第一次會問，選「顯示詳細資訊 → 瀏覽此網站」。）', flush=True)
     print(url + '\n建議 Safari「分享 → 加入主畫面」，從主畫面打開才是全螢幕。Ctrl+C 停止。', flush=True)
     def stop(*_):
         raise KeyboardInterrupt

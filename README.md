@@ -82,6 +82,25 @@ The launcher injects a temporary module using `DYLD_INSERT_LIBRARIES`. It does n
 
 The host listens on Mac loopback ports **19470** and **19471**. ADB reverse provides USB access, and requests require a random session token. Closing the phone page or losing its heartbeat releases held touches, with a fallback timeout of about **3–4 seconds**.
 
+## Injection level: `PLAYTOUCH_INJECT`
+
+One switch decides what is loaded into the game process (and therefore how video is captured):
+
+| Value | Injected dylib | Video | Extra permission |
+| --- | --- | --- | --- |
+| `minimal` (default) | `TouchBridge.dylib`: touch input only, no `sendEvent:` hook | ScreenCaptureKit helper (`Capture.swift`), JPEG | Screen Recording |
+| `full` | `TouchBridgeFull.dylib` = touch + `FrameTap.m` | H.264 taken from the game's own Metal output, decoded by WebCodecs on the phone | none |
+
+```sh
+PLAYTOUCH_INJECT=full ./Start.command
+```
+
+The two dylibs are separate builds, so in `minimal` mode no FrameTap code is loaded at all. In `minimal` mode `/health` omits `deliveredEvents` and `maxSimultaneousTouches` (they come from the diagnostic hook that only the full build has). The active mode is printed at startup.
+
+**Full mode details.** `FrameTap.m` swizzles `-[CAMetalLayer nextDrawable]`, `presentDrawable:*` / `commit` on the concrete command buffer class and `present*` on the drawable class. It adds one scale/convert pass to the game's own command buffer and hands the result to a VideoToolbox H.264 encoder. It only works while a phone is watching, never blocks the render thread (frames are dropped instead), and sets `framebufferOnly = NO` on the layer while streaming (restored afterwards; this can cost some GPU time). The stream is served at `/stream` (token header required) and settings map to encoder fps, max width and bitrate (quality 20-90 = 2-9 Mbit/s); the touch-marker option does not apply. WebCodecs only exists in secure contexts, so full mode serves HTTPS with a self-signed certificate (`PLAYTOUCH_TLS=0` turns that off, but then Safari has no `VideoDecoder`). The first visit needs "Show Details > visit this website" in Safari. If the browser has no WebCodecs, the page shows a notice and falls back to the JPEG capture helper.
+
+Tests: `sh tests/run_frametap_test.sh` (FrameTap + encoder + packet format, no game needed) and `python3 tests/host_relay_test.py` (host relay with a fake game).
+
 ## Limits and measured results
 
 - **HSR-specific launcher.** The current game path is `~/Library/Containers/io.playcover.PlayCover/Applications/com.HoYoverse.hkrpgoversea.app`.
