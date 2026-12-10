@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>HSR Touch</title>
 <style>
@@ -32,7 +33,7 @@ dialog{width:min(430px,92vw);max-height:calc(100dvh - 24px);overflow:auto;backgr
 </dialog>
 <script>
 'use strict';
-const token=location.hash.slice(1)||sessionStorage.getItem('playtouch-token')||'';if(token)sessionStorage.setItem('playtouch-token',token);history.replaceState(null,'',location.pathname);
+const token=location.hash.slice(1)||localStorage.getItem('playtouch-token')||'';if(token)localStorage.setItem('playtouch-token',token);history.replaceState(null,'',location.pathname);
 const stage=document.querySelector('#stage'),video=document.querySelector('#video'),state=document.querySelector('#state'),toolbar=document.querySelector('#toolbar');
 const fingers=new Map();let queue=[],sending=false,ratio=1.6,connected=false,sentBatches=0,displayFPS=0,drawnFrames=0,targetFPS=60,streamWidth=960;
 const headers={'Content-Type':'application/json','X-PlayTouch-Token':token};

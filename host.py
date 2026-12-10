@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""USB-only HSR video and independent native touch contacts. No dependencies."""
+"""LAN video + independent native touch contacts for a PlayCover game, driven from iPhone Safari. No dependencies."""
 import hmac
 import http.server
 import json
@@ -20,7 +20,9 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / 'build'
 RUNTIME = Path.home() / 'Library/Containers/io.playcover.PlayCover/TouchBridge'
-APP = Path.home() / 'Library/Containers/io.playcover.PlayCover/Applications/com.HoYoverse.hkrpgoversea.app/hkrpg'
+APPS = Path.home() / 'Library/Containers/io.playcover.PlayCover/Applications'
+APP = None   # 由 pick_app() 決定：PLAYTOUCH_APP=<bundle id>，或 PlayCover 裡只有一款遊戲時自動選
+LAN_IP = '127.0.0.1'
 PORT = 19470
 NATIVE_PORT = 19471
 TOKEN = ''
@@ -176,7 +178,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def allowed_host(self):
-        return self.headers.get('Host') == f'127.0.0.1:{PORT}'
+        return self.headers.get('Host') in (f'127.0.0.1:{PORT}', f'{LAN_IP}:{PORT}')
 
     def valid_token(self, value):
         return bool(TOKEN and value and hmac.compare_digest(value, TOKEN))
@@ -243,7 +245,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path not in ('/input', '/settings') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
             self.close_connection = True
             return self.reply(403, {'error': 'Unauthorized'})
-        if self.headers.get('Origin') not in (None, f'http://127.0.0.1:{PORT}'):
+        if self.headers.get('Origin') not in (None, f'http://127.0.0.1:{PORT}', f'http://{LAN_IP}:{PORT}'):
             self.close_connection = True
             return self.reply(403, {'error': 'Invalid origin'})
         try:
@@ -262,8 +264,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {'error': str(error)})
 
 
+def lan_ip():
+    # 找預設路由那張網卡的 IP；不真的送封包
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(('192.168.0.1', 9)); return s.getsockname()[0]
+        except OSError:
+            return '127.0.0.1'
+
+
+def pick_app():
+    apps = sorted(APPS.glob('*.app')) if APPS.exists() else []
+    want = os.environ.get('PLAYTOUCH_APP')
+    if want:
+        apps = [a for a in apps if a.stem == want or a.name == want]
+    if len(apps) != 1:
+        names = '\n  '.join(a.stem for a in sorted(APPS.glob('*.app'))) if APPS.exists() else '（PlayCover 裡還沒有遊戲）'
+        raise SystemExit('請用 PLAYTOUCH_APP=<bundle id> 指定遊戲：\n  ' + names)
+    info = apps[0] / 'Info.plist'
+    exe = subprocess.check_output(['/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleExecutable', str(info)], text=True).strip()
+    return apps[0] / exe
+
+
 def main():
-    global TOKEN, stream_settings
+    global TOKEN, stream_settings, APP, LAN_IP
+    APP = pick_app()
+    LAN_IP = os.environ.get('PLAYTOUCH_HOST') or lan_ip()
     build()
     try:
         stream_settings = validate_settings(json.loads((BUILD / 'stream-settings.json').read_text()))
@@ -277,9 +303,9 @@ def main():
     try:
         status = native({'op': 'status'})
     except OSError:
-        running = subprocess.run(['pgrep', '-x', 'hkrpg'], capture_output=True, text=True)
+        running = subprocess.run(['pgrep', '-x', APP.name], capture_output=True, text=True)
         if running.returncode == 0:
-            raise SystemExit('Quit HSR first, then run Start.command again. The game has to be started with the temporary touch module.')
+            raise SystemExit(f'先把 {APP.name} 關掉再執行 Start.command，遊戲必須由 bridge 帶著觸控模組啟動。')
         TOKEN = secrets.token_hex(32)
         session.write_text(json.dumps({'token': TOKEN}))
         session.chmod(0o600)
@@ -295,7 +321,7 @@ def main():
                 pass
             time.sleep(.5)
         else:
-            raise SystemExit('The HSR window is not ready yet; see build/game.log.')
+            raise SystemExit('遊戲視窗還沒出現，看 build/game.log。')
     if 'error' in status:
         raise SystemExit(status['error'])
     class Server(http.server.ThreadingHTTPServer):
@@ -304,17 +330,14 @@ def main():
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             connection.settimeout(15)
             return connection, address
-    server = Server(('127.0.0.1', PORT), Handler)
+    server = Server((LAN_IP, PORT), Handler)
     server.daemon_threads = True
-    devices = subprocess.check_output(['adb', 'devices'], text=True).splitlines()[1:]
-    ready = [line.split()[0] for line in devices if line.endswith('\tdevice')]
-    if len(ready) != 1:
-        raise SystemExit('Connect exactly one Android phone over USB and allow USB debugging.')
-    serial = ready[0]
-    subprocess.run(['adb', '-s', serial, 'reverse', f'tcp:{PORT}', f'tcp:{PORT}'], check=True, stdout=subprocess.DEVNULL)
     threading.Thread(target=capture_video, args=(status,), daemon=True).start()
-    subprocess.run(['adb', '-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', f'http://127.0.0.1:{PORT}/#{TOKEN}', '-p', 'com.android.chrome'], check=True, stdout=subprocess.DEVNULL)
-    print('HSR Touch is active over USB. On Android: tap Fullscreen, rotate to landscape, then touch the game picture. Ctrl+C to stop.', flush=True)
+    url = f'http://{LAN_IP}:{PORT}/#{TOKEN}'
+    print('\n用 iPhone 相機掃這個 QR（同一個 Wi-Fi），或在 Safari 打開下面網址：', flush=True)
+    if shutil.which('qrencode'):
+        subprocess.run(['qrencode', '-t', 'ansiutf8', url])
+    print(url + '\n建議 Safari「分享 → 加入主畫面」，從主畫面打開才是全螢幕。Ctrl+C 停止。', flush=True)
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
@@ -330,7 +353,6 @@ def main():
         server.server_close()
         for process in children:
             process.terminate()
-        subprocess.run(['adb', '-s', serial, 'reverse', '--remove', f'tcp:{PORT}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 if __name__ == '__main__':
