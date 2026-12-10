@@ -32,6 +32,20 @@ struct HostStatus: Decodable {
     var width: Double?
     var height: Double?
     var error: String?
+    var keyboard: KeyboardState?   // 遊戲有文字框取得焦點時 active = true（舊 host 沒有這個欄位）
+
+    init() {}
+    private enum K: String, CodingKey { case windowReady, width, height, error, keyboard }
+    // host 的 windowReady 是數字（0/1），也可能是布林；兩種都要收，否則整個回覆解析失敗、觸控永遠不送
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: K.self)
+        if let b = try? c.decode(Bool.self, forKey: .windowReady) { windowReady = b }
+        else if let n = try? c.decode(Int.self, forKey: .windowReady) { windowReady = n != 0 }
+        width = try? c.decode(Double.self, forKey: .width)
+        height = try? c.decode(Double.self, forKey: .height)
+        error = try? c.decode(String.self, forKey: .error)
+        keyboard = try? c.decode(KeyboardState.self, forKey: .keyboard)
+    }
 }
 
 enum APIError: LocalizedError {
@@ -134,6 +148,16 @@ final class PlayTouchAPI {
     func input(_ op: String, events: [TouchEvent]? = nil) async throws -> HostStatus {
         struct Body: Encodable { var op: String; var events: [TouchEvent]? }
         let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(Body(op: op, events: events))))
+        try check(data, http)
+        return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
+    }
+
+    /// POST /input，op = text：套用到遊戲目前取得焦點的文字框。host 回 400 + error 時（例如沒有文字框）會丟出 APIError.http。
+    @discardableResult
+    func text(_ op: TextOp) async throws -> HostStatus {
+        struct Body: Encodable { var op = "text"; var insert: String?; var backspace: Int?; var submit: Bool? }
+        let body = Body(insert: op.insert, backspace: op.backspace, submit: op.submit)
+        let (data, http) = try await perform(request("/input", method: "POST", body: try JSONEncoder().encode(body)))
         try check(data, http)
         return (try? JSONDecoder().decode(HostStatus.self, from: data)) ?? HostStatus()
     }

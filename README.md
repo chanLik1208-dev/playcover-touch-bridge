@@ -153,6 +153,18 @@ xcrun devicectl device install app --device <device udid> <path to PlayTouch.app
 sh ios/tests/run_ios_tests.sh      # parser / Annex-B / codec round trips + live test against the real host.py and FrameTap on macOS
 ```
 
+## Remote keyboard (both injection levels)
+
+When the game focuses a text field (login, chat, naming), the phone can type into it. `TouchBridge.m` (minimal and full build, no extra swizzle) finds the current first responder with a responder-chain probe (`sendAction:to:nil` + one category method) and with `UITextField/UITextView` begin/end-editing and `UIKeyboardWillShow/Hide` notifications. Unity's hidden `UITextField`/`UITextView` is a normal `UIKeyInput` first responder, so it is covered.
+
+- `status` (also in `/health` and every `/input` reply) now carries `keyboard: {active, text, secure, keyboardType, returnKeyType, shown}`. `text` is cut to 256 UTF-16 units at a character boundary and is always empty for secure fields; nothing logs it.
+- New op `{"op":"text","insert":"...","backspace":N,"submit":bool}` through `POST /input` (same token / origin / 16000-byte checks). Order: `deleteBackward` N times, `insertText:`, then submit (`textFieldShouldReturn:` + `EditingDidEndOnExit` for a `UITextField`, `insertText:"\n"` for a text view). `insert` <= 512 UTF-16 units, `backspace` 0..512; host.py validates and forwards only these keys. With no focused field the reply is `400 {"error":"No text field is focused"}`.
+- `index.html`: when `keyboard.active` turns true a bar appears with a prominent "輸入文字" button (iOS Safari only opens its keyboard from a tap); the input is prefilled (not for secure fields, which use `type=password`), every edit becomes a diff (`kbDiff`: one backspace per removed character, then an insert), Enter submits, the bar hides when the field closes. IME composition is sent when it ends.
+- iOS app: a hidden `UITextField` becomes first responder by itself, keyboard type / return key / secure entry are mapped from the status, a preview bar sits above the keyboard (the keyboard overlays the picture, touches keep working), a small keyboard button re-opens it after you hide it.
+- Caveats: edits apply at the game field's caret (the diff assumes it is at the end); text longer than 256 units is only mirrored up to 256; the phone resyncs from the game's text after you stop typing for 1.5 s.
+
+Tests (private ports only): `python3 tests/host_relay_test.py` (text passthrough), `sh tests/run_keyboard_catalyst_test.sh` (real dylib in a Mac Catalyst probe with a plain and a secure `UITextField`, port 19491 via `PLAYTOUCH_NATIVE_PORT`), `node tests/keyboard_browser_test.mjs` (headless Chrome + fake game field, ports 19485/19486), `sh ios/tests/run_ios_tests.sh` (diff logic in Swift and node, `PlaySession.sendText` against a fake field).
+
 ## Limits and measured results
 
 - **HSR-specific launcher.** The current game path is `~/Library/Containers/io.playcover.PlayCover/Applications/com.HoYoverse.hkrpgoversea.app`.

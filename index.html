@@ -10,9 +10,11 @@ body{display:grid;place-items:center}#stage{position:relative;touch-action:none;
 [hidden]{display:none!important}#screen{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}#notice{position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:20;max-width:min(560px,90vw);background:#4a2a12ee;border:1px solid #ffb86b;border-radius:14px;padding:8px 12px;font-size:12px;line-height:1.4}
 dialog{width:min(430px,92vw);max-height:calc(100dvh - 24px);overflow:auto;background:#131923;color:#fff;border:1px solid #ffffff35;border-radius:20px;padding:20px;font-size:15px}dialog::backdrop{background:#0009}h1{font-size:20px;margin:0 0 14px}#presets,.fields,.actions{display:flex;gap:8px}.fields{margin:14px 0}.fields label{flex:1}.fields select{width:100%;margin-top:6px}select{min-height:44px;background:#232d3c;color:#fff;border:1px solid #ffffff40;border-radius:10px;padding:8px;font:inherit}#presets button{flex:1;padding:7px}#quality{width:100%;min-height:44px;accent-color:#73f9e2}.check{display:flex;align-items:center;gap:8px;min-height:44px;margin:6px 0}.check input{width:22px;height:22px;accent-color:#73f9e2}.actions{justify-content:flex-end;margin-top:14px}#apply{background:#73f9e2;color:#07120e;font-weight:650}#metrics,#settingError{font-size:13px;line-height:1.45;margin:10px 0 0}#metrics{color:#c6d0df}#settingError{color:#ffbcad}
 #toolbar{left:8px;top:8px;width:max-content;max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);padding:6px;border-radius:20px;gap:4px;opacity:var(--bar-opacity,.95);touch-action:none;flex-wrap:wrap}#toolbar.idle,#toolbar[data-auto-fade="true"].dim{opacity:var(--bar-idle-opacity,.2)}#toolbar-head{display:flex;gap:2px;flex-shrink:0}#grab,#directionButton{width:44px;padding:0;font-size:23px}#grab{cursor:grab;background:transparent}#grab:active{cursor:grabbing}#toolbar>button{padding:7px 10px}#toolbar #state{width:105px;max-height:34px;overflow:hidden;line-height:15px;padding:0 5px;overflow-wrap:anywhere}#toolbar[data-direction="vertical"]{flex-direction:column;flex-wrap:nowrap;width:104px}#toolbar[data-direction="vertical"]>button{width:100%}#toolbar[data-direction="vertical"] #state{width:100%;text-align:center;font-size:10px}#toolbar.dragging{transition:none}button:active{filter:brightness(1.3)}#toolbarOptions{border:0;border-top:1px solid #ffffff25;margin:18px 0 0;padding:16px 0 0;min-width:0}#toolbarOptions legend{font-size:17px;font-weight:650;padding:0 0 8px}#toolbarOptions select{width:100%;margin:6px 0 12px}#toolbarOptions input[type="range"]{width:100%;min-height:44px;accent-color:#73f9e2}#toolbarOptions small{display:block;color:#c6d0df;margin:8px 0}
+#kbWrap{position:fixed;left:0;right:0;top:8px;z-index:15;display:flex;justify-content:center;pointer-events:none}#kbBar{pointer-events:auto;display:flex;gap:6px;align-items:center;width:min(540px,calc(100vw - 260px));min-width:260px;background:#080b13f2;border:1px solid #73f9e2aa;border-radius:24px;padding:5px 6px}#kbInput{flex:1;min-width:0;min-height:44px;font:16px system-ui;color:#fff;background:#232d3c;border:1px solid #ffffff40;border-radius:14px;padding:0 12px;-webkit-user-select:text;user-select:text;-webkit-appearance:none;appearance:none}#kbOpen{background:#73f9e2;color:#07120e;font-weight:650;font-size:15px;padding:7px 16px}#kbBar:focus-within #kbOpen{display:none}#kbSend{background:#ffffff22}#kbClose{width:44px;padding:0;font-size:20px;background:transparent}#kbError{position:absolute;top:100%;left:12px;margin-top:4px;color:#ffbcad;font-size:12px}
 </style>
 <div id="stage"><img id="video" alt="HSR view, touch directly to control the game" draggable="false"><canvas id="screen" hidden aria-label="HSR view, touch directly to control the game"></canvas></div>
 <div id="notice" hidden role="status"></div>
+<div id="kbWrap"><div id="kbBar" hidden role="group" aria-label="輸入文字"><button id="kbOpen" type="button">輸入文字</button><input id="kbInput" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="輸入文字"><button id="kbSend" type="button" aria-label="送出">↵</button><button id="kbClose" type="button" aria-label="關閉文字列">×</button><span id="kbError" role="status"></span></div></div>
 <div id="toolbar" data-direction="vertical" data-auto-fade="true" aria-label="HSR Touch controls">
 <div id="toolbar-head"><button id="grab" aria-label="Drag the toolbar; arrow keys move it" title="Drag the toolbar">⠿</button><button id="directionButton" aria-label="Arrange horizontally" title="Arrange horizontally">↔</button></div>
 <button id="full" title="Fullscreen">Fullscreen</button><button id="reset" title="Release all touches">Release touches</button><button id="settingsButton">Stream</button><span id="state" role="status">Connecting…</span></div>
@@ -79,9 +81,9 @@ setInterval(flush,8);
 async function reset(){clearLocal();try{await rpc('reset');state.textContent='Ready · USB';connected=true}catch(e){state.textContent=e.message;connected=false}}
 document.querySelector('#reset').onclick=reset;
 document.querySelector('#full').onclick=async()=>{try{await document.documentElement.requestFullscreen();await screen.orientation.lock('landscape')}catch(e){}document.querySelector('#hint').style.display='none';if('wakeLock'in navigator)try{await navigator.wakeLock.request('screen')}catch(e){}};
-document.addEventListener('visibilitychange',()=>{if(document.hidden){clearLocal();fetch('/input',{method:'POST',headers,body:JSON.stringify({op:'reset'}),keepalive:true}).catch(()=>{})}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){clearLocal();kbInput.blur();fetch('/input',{method:'POST',headers,body:JSON.stringify({op:'reset'}),keepalive:true}).catch(()=>{})}});
 addEventListener('contextmenu',e=>e.preventDefault());
-setInterval(async()=>{if(document.hidden)return;try{const s=await rpc(fingers.size?'keepalive':'status');if(!s.windowReady)throw Error('Open the HSR window');if(!native){ratio=s.width/s.height;fit()}connected=true;if(!fingers.size)state.textContent=displayFPS+'/'+targetFPS+' fps · '+streamWidth+' px'}catch(e){connected=false;state.textContent=e.message}},900);
+setInterval(async()=>{if(document.hidden)return;try{const t0=performance.now(),s=await rpc(fingers.size?'keepalive':'status');updateKeyboard(s.keyboard,t0);if(!s.windowReady)throw Error('Open the HSR window');if(!native){ratio=s.width/s.height;fit()}connected=true;if(!fingers.size)state.textContent=displayFPS+'/'+targetFPS+' fps · '+streamWidth+' px'}catch(e){connected=false;state.textContent=e.message}},900);
 const dialog=document.querySelector('#settingsDialog'),errorLabel=document.querySelector('#settingError'),applyButton=document.querySelector('#apply');
 function setFields(s){for(const k of ['fps','width','quality'])document.getElementById(k).value=s[k];if(s.codec)document.querySelector('#codec').value=s.codec;document.querySelector('#showTouches').checked=s.showTouches;document.querySelector('#qualityValue').textContent=qText(s.quality)}
 function qText(v){return native?(v/10).toFixed(1)+' Mbit/s':v+'%'}
@@ -142,7 +144,41 @@ if(mode==='full'){let ok=false;try{ok=!!window.VideoDecoder&&(await VideoDecoder
 if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('#qualityName').textContent='Video bitrate';document.querySelector('#codecLabel').hidden=false;document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();return}
 notice('WebCodecs is unavailable here (it needs HTTPS and iOS 16.4 or newer), so the picture falls back to JPEG screen capture. The Mac needs Screen Recording permission for that. Tap to dismiss.')}
 getSettings().catch(()=>{});drawFrames()}
+// ---- remote keyboard: the game focused a text field (status.keyboard.active). iOS Safari opens its keyboard only from a tap, so the bar shows a button. ----
+/*KBDIFF-BEGIN*/
+const KB_LIMIT=512;   // UTF-16 units per insert, backspaces per op (the same limits as TouchBridge.m / host.py)
+const kbSegmenter=window.Intl&&Intl.Segmenter?new Intl.Segmenter(undefined,{granularity:'grapheme'}):null;
+function kbSegment(s){return kbSegmenter?Array.from(kbSegmenter.segment(s),x=>x.segment):Array.from(s)}
+// Text ops that turn `prev` into `next` at the end of the field: backspace the differing tail of prev (one per character), insert the rest.
+function kbDiff(prev,next){const a=kbSegment(prev),b=kbSegment(next);let p=0;while(p<a.length&&p<b.length&&a[p]===b[p])p++;
+const ops=[];for(let back=a.length-p;back>0;){const n=Math.min(back,KB_LIMIT);ops.push({backspace:n});back-=n}
+const chunks=[];let chunk='';for(const g of b.slice(p)){if(chunk&&chunk.length+g.length>KB_LIMIT){chunks.push(chunk);chunk=''}chunk+=g}if(chunk)chunks.push(chunk);
+if(ops.length&&chunks.length)ops[ops.length-1].insert=chunks.shift();for(const c of chunks)ops.push({insert:c});return ops}
+/*KBDIFF-END*/
+const kbBar=document.querySelector('#kbBar'),kbInput=document.querySelector('#kbInput'),kbErr=document.querySelector('#kbError');
+const KB_INPUTMODE={3:'url',4:'numeric',5:'tel',6:'tel',7:'email',8:'decimal',10:'search',11:'numeric'},KB_ENTER={1:'go',2:'search',3:'go',4:'next',5:'go',6:'search',7:'send',8:'search',9:'done',11:'next'};
+let kbState={active:false},kbLast='',kbDismissed=false,kbChain=Promise.resolve(),kbPending=0,kbTypedAt=0,kbSettledAt=0,kbForceSync=false;
+async function kbPost(body){const r=await fetch('/input',{method:'POST',headers,body:JSON.stringify({op:'text',...body})});const data=await r.json().catch(()=>({}));if(!r.ok||data.error)throw Error(data.error||'Connection lost');return data}
+function kbEnqueue(op){kbPending++;kbChain=kbChain.then(()=>kbPost(op)).then(()=>{kbErr.textContent=''},e=>{kbErr.textContent=e.message;kbForceSync=true}).finally(()=>{if(--kbPending===0)kbSettledAt=performance.now()})}
+function kbSync(){const v=kbInput.value;for(const op of kbDiff(kbLast,v))kbEnqueue(op);kbLast=v;kbTypedAt=performance.now()}
+function kbSubmit(){kbSync();kbEnqueue({submit:true});kbForceSync=true;if(kbState.secure){kbInput.value='';kbLast=''}}
+let kbComposing=false;kbInput.addEventListener('compositionstart',()=>{kbComposing=true});kbInput.addEventListener('input',e=>{if(!e.isComposing)kbSync()});kbInput.addEventListener('compositionend',()=>{kbComposing=false;kbSync()});
+kbInput.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();kbSubmit()}});
+document.querySelector('#kbOpen').onclick=()=>kbInput.focus();
+document.querySelector('#kbSend').onclick=kbSubmit;
+document.querySelector('#kbClose').onclick=()=>{kbDismissed=true;kbBar.hidden=true;kbInput.blur()};
+function kbSetTraits(k){kbInput.type=k.secure?'password':'text';kbInput.inputMode=KB_INPUTMODE[k.keyboardType]||'text';kbInput.enterKeyHint=KB_ENTER[k.returnKeyType]||'enter'}
+// k = status.keyboard; t0 = when the status request started (a reply older than the last text op must not overwrite what was typed)
+function updateKeyboard(k,t0){if(!k||!k.active){if(kbState.active){kbBar.hidden=true;kbInput.blur();kbInput.value='';kbLast='';kbErr.textContent=''}kbState={active:false};kbDismissed=false;return}
+const rising=!kbState.active,changed=rising||k.secure!==kbState.secure||k.keyboardType!==kbState.keyboardType||k.returnKeyType!==kbState.returnKeyType;
+if(changed)kbSetTraits(k);
+if(rising){kbInput.value=k.secure?'':k.text;kbLast=kbInput.value;kbForceSync=false;kbTypedAt=0;kbDismissed=false}
+else if(!k.secure&&!kbComposing&&kbPending===0&&t0>kbSettledAt&&k.text!==kbInput.value&&(kbForceSync||t0-kbTypedAt>1500)){kbInput.value=k.text;kbLast=k.text}
+if(kbForceSync&&kbPending===0&&t0>kbSettledAt)kbForceSync=false;
+kbState={active:true,secure:!!k.secure,keyboardType:k.keyboardType,returnKeyType:k.returnKeyType};kbBar.hidden=kbDismissed}
+function kbViewport(){const v=window.visualViewport;document.querySelector('#kbWrap').style.top=8+(v?v.offsetTop:0)+'px'}
+if(window.visualViewport){visualViewport.addEventListener('resize',kbViewport);visualViewport.addEventListener('scroll',kbViewport)}
 reset();start();
-window.playTouchDiagnostics=()=>({fingers:fingers.size,sentBatches,connected,ratio,displayFPS,targetFPS,streamWidth,frameWidth:native?screenCanvas.width:video.naturalWidth,frameHeight:native?screenCanvas.height:video.naturalHeight,renderer:native?'webcodecs':'image',toolbar:{...barPrefs,idle:toolbar.classList.contains('idle'),left:toolbar.getBoundingClientRect().left,top:toolbar.getBoundingClientRect().top,width:toolbar.offsetWidth,height:toolbar.offsetHeight}});
+window.playTouchDiagnostics=()=>({fingers:fingers.size,sentBatches,connected,ratio,displayFPS,targetFPS,streamWidth,frameWidth:native?screenCanvas.width:video.naturalWidth,frameHeight:native?screenCanvas.height:video.naturalHeight,renderer:native?'webcodecs':'image',keyboard:{active:kbState.active,secure:!!kbState.secure,barVisible:!kbBar.hidden,pending:kbPending},toolbar:{...barPrefs,idle:toolbar.classList.contains('idle'),left:toolbar.getBoundingClientRect().left,top:toolbar.getBoundingClientRect().top,width:toolbar.offsetWidth,height:toolbar.offsetHeight}});
 </script>
 </html>

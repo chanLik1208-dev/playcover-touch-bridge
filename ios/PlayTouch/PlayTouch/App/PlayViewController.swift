@@ -14,6 +14,8 @@ final class PlayViewController: UIViewController {
     private let statusLabel = UILabel()
     private let codecControl = UISegmentedControl(items: ["H.264", "HEVC"])
     private let codecCaption = UILabel()
+    private var keyboard: RemoteKeyboard!
+    private let keyboardButton = UIButton(type: .system)
     private var displayLink: CADisplayLink?
     private var observers: [NSObjectProtocol] = []
     private var exited = false
@@ -43,7 +45,31 @@ final class PlayViewController: UIViewController {
         surface.contentRect = { [weak self] in self?.video.contentRect ?? .zero }
         view.addSubview(surface)
         buildOverlay()
+        buildKeyboard()
         wireSession()
+    }
+
+    // MARK: 遠端鍵盤：遊戲的文字框取得焦點時自動叫出 iPhone 鍵盤（覆蓋在畫面上，預覽列在鍵盤上方）
+    private func buildKeyboard() {
+        keyboard = RemoteKeyboard(session: session)
+        view.insertSubview(keyboard.field, at: 0)
+        var cfg = UIButton.Configuration.filled()
+        cfg.image = UIImage(systemName: "keyboard")
+        cfg.baseBackgroundColor = UIColor.black.withAlphaComponent(0.55)
+        cfg.baseForegroundColor = .white
+        cfg.cornerStyle = .capsule
+        keyboardButton.configuration = cfg
+        keyboardButton.isHidden = true
+        keyboardButton.accessibilityLabel = NSLocalizedString("Show keyboard", comment: "")
+        keyboardButton.addAction(UIAction { [weak self] _ in self?.keyboard.reopen() }, for: .touchUpInside)
+        keyboardButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(keyboardButton)
+        NSLayoutConstraint.activate([
+            keyboardButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            keyboardButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            keyboardButton.widthAnchor.constraint(equalToConstant: 52), keyboardButton.heightAnchor.constraint(equalToConstant: 40),
+        ])
+        keyboard.onReopenAvailable = { [weak self] available in self?.keyboardButton.isHidden = !available }
     }
 
     private func wireSession() {
@@ -67,6 +93,7 @@ final class PlayViewController: UIViewController {
             codecCaption.alpha = mode == .full ? 1 : 0.4
             if mode == .full { Task { await self.syncCodec() } }
         }
+        session.onKeyboard = { [weak self] k in self?.keyboard.apply(k) }
         session.onClearFingers = { [weak self] in self?.surface.clear() }
         session.onConnected = { [weak self] in self?.onConnected?() }
         session.onFatal = { [weak self] message in self?.leave(message) }

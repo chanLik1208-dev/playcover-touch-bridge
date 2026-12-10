@@ -3,12 +3,24 @@
 //   frames/s, UIApplication.applicationState and the UIScene activation state,
 // and every scene lifecycle notification as it happens. It contains no game code. It exits after argv[1] seconds.
 // Build target: arm64-apple-ios15.0-macabi (same as TouchBridge.m), run directly, with the dylib in DYLD_INSERT_LIBRARIES.
+//
+// PROBE_KEYBOARD=1 (tests/run_keyboard_catalyst_test.sh): also shows two UITextFields, a plain one ("hi", email keyboard,
+// Go key) and a secure one, and reads commands on stdin: "focus plain" | "focus secure" | "resign" | "dump" |
+// "expect-secure <text>" | "quit". The secure field's text is never printed (only its length / a match flag).
+// A stand-in PTFakeMetaTouch class answers TouchBridge's "is the PlayTools touch API there" check (a real game has the real one).
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdatomic.h>
 
+@interface PTFakeMetaTouch : NSObject @end
+@implementation PTFakeMetaTouch
++ (NSInteger)fakeTouchId:(NSInteger)tid AtPoint:(CGPoint)p withTouchPhase:(UITouchPhase)phase inWindow:(UIWindow *)w onView:(UIView *)v { return tid < 0 ? 0 : tid; }
+@end
+
 static _Atomic long gFrames, gCalls;
+static UITextField *gPlain, *gSecure;
+static int gPlainReturns, gPlainExit, gPlainPrimary, gSecureReturns;
 static double gSeconds = 8;
 
 @interface ProbeView : UIView @end
@@ -16,9 +28,23 @@ static double gSeconds = 8;
 + (Class)layerClass { return CAMetalLayer.class; }
 @end
 
-@interface ProbeController : UIViewController { id<MTLCommandQueue> _queue; CADisplayLink *_link; }
+@interface ProbeController : UIViewController <UITextFieldDelegate> { id<MTLCommandQueue> _queue; CADisplayLink *_link; }
 @end
 @implementation ProbeController
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == gPlain) gPlainReturns++; else gSecureReturns++;
+    return YES;
+}
+- (void)addKeyboardFields {
+    gPlain = [[UITextField alloc] initWithFrame:CGRectMake(10, 10, 280, 30)];
+    gPlain.borderStyle = UITextBorderStyleRoundedRect; gPlain.text = @"hi"; gPlain.delegate = self;
+    gPlain.keyboardType = UIKeyboardTypeEmailAddress; gPlain.returnKeyType = UIReturnKeyGo;
+    [gPlain addAction:[UIAction actionWithHandler:^(UIAction *a) { gPlainExit++; }] forControlEvents:UIControlEventEditingDidEndOnExit];
+    [gPlain addAction:[UIAction actionWithHandler:^(UIAction *a) { gPlainPrimary++; }] forControlEvents:UIControlEventPrimaryActionTriggered];
+    gSecure = [[UITextField alloc] initWithFrame:CGRectMake(10, 50, 280, 30)];
+    gSecure.borderStyle = UITextBorderStyleRoundedRect; gSecure.secureTextEntry = YES; gSecure.delegate = self;
+    [self.view addSubview:gPlain]; [self.view addSubview:gSecure];
+}
 - (void)loadView {
     ProbeView *v = [[ProbeView alloc] initWithFrame:CGRectMake(0, 0, 320, 180)];
     CAMetalLayer *l = (CAMetalLayer *)v.layer;
@@ -29,6 +55,7 @@ static double gSeconds = 8;
     self.view = v;
 }
 - (void)viewDidAppear:(BOOL)animated {
+    if (getenv("PROBE_KEYBOARD")) [self addKeyboardFields];
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
@@ -88,7 +115,40 @@ static UIWindow *gWindow;
 }
 @end
 
+static void handleCommand(NSString *line) {
+    NSArray<NSString *> *p = [line componentsSeparatedByString:@" "];
+    NSString *cmd = p.firstObject, *arg = p.count > 1 ? [[p subarrayWithRange:NSMakeRange(1, p.count - 1)] componentsJoinedByString:@" "] : @"";
+    if ([cmd isEqual:@"focus"]) {
+        UITextField *f = [arg isEqual:@"secure"] ? gSecure : gPlain;
+        BOOL ok = [f becomeFirstResponder];
+        f.selectedTextRange = [f textRangeFromPosition:f.endOfDocument toPosition:f.endOfDocument];   // Mac text fields select everything on focus; a game's field has a caret at the end
+        printf("[probe] focus %s ok=%d first=%d\n", arg.UTF8String, ok, f.isFirstResponder);
+    } else if ([cmd isEqual:@"resign"]) {
+        [gPlain resignFirstResponder]; [gSecure resignFirstResponder];
+        printf("[probe] resigned\n");
+    } else if ([cmd isEqual:@"dump"]) {
+        printf("[probe] dump plain=%s returns=%d exit=%d primary=%d secureLen=%lu secureReturns=%d\n", gPlain.text.UTF8String, gPlainReturns, gPlainExit, gPlainPrimary, (unsigned long)gSecure.text.length, gSecureReturns);
+    } else if ([cmd isEqual:@"expect-secure"]) {
+        printf("[probe] secure_matches=%d\n", [gSecure.text isEqualToString:arg]);
+    } else if ([cmd isEqual:@"quit"]) {
+        exit(0);
+    }
+    fflush(stdout);
+}
+
+static void startCommandReader(void) {
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
+        char buf[1024];
+        while (fgets(buf, sizeof buf, stdin)) {
+            NSString *line = [[NSString stringWithUTF8String:buf] stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+            dispatch_async(dispatch_get_main_queue(), ^{ handleCommand(line); });
+        }
+    }];
+    [t start];
+}
+
 int main(int argc, char **argv) {
+    if (getenv("PROBE_KEYBOARD")) startCommandReader();
     if (argc > 1) gSeconds = atof(argv[1]);
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, nil); }
 }

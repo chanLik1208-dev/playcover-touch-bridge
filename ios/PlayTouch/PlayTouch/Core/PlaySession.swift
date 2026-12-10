@@ -19,6 +19,7 @@ final class PlaySession {
     var onAspect: ((Double) -> Void)?
     var onConnected: (() -> Void)?                 // 第一次成功連上（可用來存進 Keychain）
     var onFatal: ((String) -> Void)?               // 不可重試的錯誤（憑證變了、token 被拒）
+    var onKeyboard: ((KeyboardState) -> Void)?     // 每次狀態輪詢都會呼叫（遊戲的文字框是否取得焦點、鍵盤種類）
     var onClearFingers: (() -> Void)?              // 本地觸控被清掉時（讓 view 同步清掉自己的手指表）
     var onImage: ((CGImage) -> Void)?              // minimal
     nonisolated(unsafe) var onSample: ((CMSampleBuffer) -> Void)?   // full；在串流 queue 上呼叫
@@ -33,6 +34,10 @@ final class PlaySession {
     private(set) var statusText = ""
     private(set) var settings: StreamSettings?
 
+    private var textQueue: [TextOp] = []
+    private var textSending = false
+    private(set) var textSettledAt = Date.distantPast   // 最後一個文字操作送完的時間
+    private(set) var keyboard = KeyboardState.inactive
     private var queue = TouchQueue()
     private var active = Set<Int>()
     private var sending = false
@@ -61,6 +66,8 @@ final class PlaySession {
         tasks = []
         clearLocal()
         connected = false
+        textQueue.removeAll()
+        publishKeyboard(.inactive)
         _ = try? await api.input("reset")
     }
 
@@ -128,6 +135,7 @@ final class PlaySession {
                 if s.windowReady != true { throw APIError.http(0, NSLocalizedString("Open the game window on the Mac", comment: "")) }
                 if mode == .minimal, let w = s.width, let h = s.height, h > 0 { onAspect?(w / h) }
                 connected = true
+                publishKeyboard(s.keyboard ?? .inactive)
                 if active.isEmpty { setStatus(summary()) }
             } catch {
                 if Task.isCancelled { return }
@@ -169,6 +177,36 @@ final class PlaySession {
         targetFPS = applied.fps
         streamWidth = applied.width
     }
+
+    // MARK: 文字（遠端鍵盤）
+    private func publishKeyboard(_ k: KeyboardState) {
+        keyboard = k
+        onKeyboard?(k)
+    }
+
+    /// 文字操作依序送出（上一個回來才送下一個，順序不能亂）。失敗只顯示在狀態列，不會中斷連線。
+    func sendText(_ ops: [TextOp]) {
+        textQueue.append(contentsOf: ops)
+        guard !textSending, !textQueue.isEmpty else { return }
+        textSending = true
+        Task { [weak self] in
+            guard let self else { return }
+            while !self.textQueue.isEmpty {
+                let op = self.textQueue.removeFirst()
+                do {
+                    try await self.api.text(op)
+                } catch {
+                    if Task.isCancelled || self.handle(error) { break }
+                    self.setStatus(error.localizedDescription)
+                }
+            }
+            self.textSending = false
+            self.textSettledAt = Date()
+        }
+    }
+
+    /// 還有文字操作在路上（這時候不要用 host 回報的文字覆蓋本地文字）
+    var hasPendingText: Bool { textSending || !textQueue.isEmpty }
 
     // MARK: 觸控
     /// 新手指可否被接受（尚未連上時 index.html 一樣忽略）

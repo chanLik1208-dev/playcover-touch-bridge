@@ -26,9 +26,20 @@ host.PORT = port
 requests = []
 
 
+# A fake game text field: focused from the start with "hi"; text ops edit it; submit closes the keyboard (like most games).
+field = {'active': True, 'text': 'hi'}
+
+
 def fake_native(req):
-    requests.append({'op': req.get('op'), 'events': req.get('events')})
-    return {'windowReady': True, 'width': 1280, 'height': 720}
+    requests.append({'op': req.get('op'), 'events': req.get('events'), **({'text': {k: req[k] for k in ('insert', 'backspace', 'submit')}} if req.get('op') == 'text' else {})})
+    if req.get('op') == 'text':
+        if not field['active']:
+            return {'error': 'No text field is focused'}
+        field['text'] = field['text'][:len(field['text']) - req['backspace']] + req['insert']
+        if req['submit']:
+            field['active'] = False
+    keyboard = {'active': field['active'], 'text': field['text'] if field['active'] else '', 'secure': False, 'keyboardType': 0, 'returnKeyType': 9}
+    return {'windowReady': 1, 'width': 1280, 'height': 720, 'keyboard': keyboard}   # windowReady is a number like the real bridge
 
 
 host.native = fake_native

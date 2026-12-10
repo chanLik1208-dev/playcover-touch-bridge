@@ -140,6 +140,50 @@ func unitTests() {
     let p = ContentRect.normalize(CGPoint(x: r.minX + r.width / 4, y: r.minY + r.height * 0.75), in: r)
     check(p.x == 0.25 && p.y == 0.75, "touch maps through the content rect")
     check(ContentRect.normalize(CGPoint(x: -50, y: 5000), in: r) == (0, 1), "positions clamp to 0..1")
+    textTests()
+}
+
+// 文字 diff（和 index.html 的 kbDiff 用同一組向量，見 ios/tests/textdiff_check.mjs）
+func textTests() {
+    func ops(_ a: String, _ b: String) -> [TextOp] { TextDiff.ops(from: a, to: b) }
+    check(ops("", "abc") == [TextOp(insert: "abc")], "text diff: typing into an empty field is one insert")
+    check(ops("abc", "abcd") == [TextOp(insert: "d")], "text diff: append one character")
+    check(ops("abcd", "abc") == [TextOp(backspace: 1)], "text diff: delete the last character")
+    check(ops("abc", "abc").isEmpty, "text diff: no change, no ops")
+    check(ops("hello", "help") == [TextOp(insert: "p", backspace: 2)], "text diff: replace the tail = backspace + insert in one op")
+    check(ops("abc", "") == [TextOp(backspace: 3)], "text diff: clearing the field")
+    check(ops("好", "你好") == [TextOp(insert: "你好", backspace: 1)], "text diff: no common prefix")
+    check(ops("a😀", "a") == [TextOp(backspace: 1)], "text diff: an emoji (2 UTF-16 units) is one backspace")
+    check(ops("e\u{301}", "") == [TextOp(backspace: 1)], "text diff: a combining sequence is one backspace")
+    check(ops("🇯🇵🇹🇼", "🇯🇵") == [TextOp(backspace: 1)], "text diff: a flag (2 scalars) is one backspace")
+    check(ops("ab", "ab😀").first == TextOp(insert: "😀"), "text diff: insert an emoji")
+    let longText = String(repeating: "x", count: 1300)
+    let longOps = ops("", longText)
+    check(longOps.count == 3 && longOps.allSatisfy { ($0.insert?.utf16.count ?? 0) <= 512 } && TextDiff.apply(longOps, to: "") == longText, "text diff: 1300 characters split into inserts of at most 512 UTF-16 units")
+    let emojiText = String(repeating: "😀", count: 300)   // 600 UTF-16 units
+    let emojiOps = ops("", emojiText)
+    check(emojiOps.count == 2 && emojiOps.allSatisfy { ($0.insert?.utf16.count ?? 0) <= 512 } && TextDiff.apply(emojiOps, to: "") == emojiText, "text diff: chunks never split a surrogate pair")
+    let wipe = ops(String(repeating: "y", count: 1100), "z")
+    check(wipe == [TextOp(backspace: 512), TextOp(backspace: 512), TextOp(insert: "z", backspace: 76)], "text diff: 1100 backspaces split at 512, insert joins the last one (\(wipe))")
+    // 隨機：套用 diff 後一定等於目標字串，每個操作都在上限內
+    var rng = SystemRandomNumberGenerator()
+    let alphabet: [String] = ["a", "b", "好", "😀", "e\u{301}", "🇯🇵", " ", "\n"]
+    var okRandom = true
+    for _ in 0..<500 {
+        let a = (0..<Int.random(in: 0...12, using: &rng)).map { _ in alphabet.randomElement(using: &rng)! }.joined()
+        let b = (0..<Int.random(in: 0...12, using: &rng)).map { _ in alphabet.randomElement(using: &rng)! }.joined()
+        let o = ops(a, b)
+        if TextDiff.apply(o, to: a) != b || !o.allSatisfy({ ($0.backspace ?? 0) <= 512 && ($0.insert?.utf16.count ?? 0) <= 512 }) { okRandom = false; break }
+    }
+    check(okRandom, "text diff: 500 random pairs round-trip (apply(diff(a, b), a) == b)")
+    // JSON：只送有值的欄位；status.keyboard 解碼（windowReady 是數字也要能解）
+    let enc = String(data: try! JSONEncoder().encode(TextOp(insert: "x")), encoding: .utf8)!
+    check(enc == "{\"insert\":\"x\"}", "TextOp encodes only the fields that are set")
+    let json = Data(#"{"ok":true,"windowReady":1,"width":1280,"height":720,"keyboard":{"active":true,"text":"hi","secure":true,"keyboardType":7,"returnKeyType":9}}"#.utf8)
+    let st = try! JSONDecoder().decode(HostStatus.self, from: json)
+    check(st.windowReady == true && st.keyboard == KeyboardState(active: true, text: "hi", secure: true, keyboardType: 7, returnKeyType: 9), "HostStatus decodes status.keyboard")
+    let old = try! JSONDecoder().decode(HostStatus.self, from: Data(#"{"windowReady":1,"width":1,"height":1}"#.utf8))
+    check(old.keyboard == nil, "an older host without keyboard decodes to nil")
 }
 
 // MARK: - 2. codec round trip with real VideoToolbox output
@@ -325,6 +369,7 @@ func liveFull(_ urlText: String) async {
     session.onAspect = { box.aspect = $0 }
     session.onFatal = { box.fatal = $0 }
     session.onStatus = { box.status = $0 }
+    session.onKeyboard = { k in box.lock.lock(); box.keyboard = k; if box.keyboardSeen.last != k { box.keyboardSeen.append(k) }; box.lock.unlock() }
     session.start()
     try? await Task.sleep(nanoseconds: 3_000_000_000)
     check(box.mode == "full" && box.fatal == nil, "PlaySession detects full mode (status: \(box.status))")
@@ -345,6 +390,18 @@ func liveFull(_ urlText: String) async {
     session.flushTouches()
     try? await Task.sleep(nanoseconds: 1_200_000_000)   // 也讓 keepalive/status 輪詢跑過
     check(session.fingerCount == 0, "no fingers left after up/cancel")
+
+    // 遠端鍵盤：host 的假遊戲文字框一開始就取得焦點、內容 "hi"
+    check(box.keyboard.active && box.keyboard.text == "hi" && box.keyboard.returnKeyType == 9, "PlaySession reports status.keyboard (active, text hi, return key done)")
+    session.sendText(TextDiff.ops(from: "hi", to: "hey"))
+    try? await Task.sleep(nanoseconds: 1_800_000_000)
+    check(box.keyboard.active && box.keyboard.text == "hey" && !session.hasPendingText, "typing e,y: ops reached the host in order, field now says hey")
+    session.sendText([TextOp(submit: true)])
+    try? await Task.sleep(nanoseconds: 1_800_000_000)
+    check(!box.keyboard.active, "submit closed the fake field -> keyboard inactive")
+    session.sendText([TextOp(insert: "late")])   // 沒有文字框了：host 回 400，只會顯示在狀態列，不能弄壞連線
+    try? await Task.sleep(nanoseconds: 1_200_000_000)
+    check(session.connected && box.fatal == nil, "a text op with no focused field is a soft error, the session stays connected")
 
     // codec 切換：POST /settings → 新 config + 關鍵幀
     let before = box.samples
@@ -382,6 +439,8 @@ final class LiveBox: @unchecked Sendable {
     var fatal: String?
     var status = ""
     var images = 0
+    var keyboard = KeyboardState.inactive
+    var keyboardSeen: [KeyboardState] = []
 }
 
 @MainActor

@@ -4,6 +4,7 @@
 #   2. index.html's HEVC hvcC / codec-string builder against VideoToolbox's own output (needs node)
 #   3. live: the real FrameTap.m (Metal, Annex-B packets) behind the real host.py (HTTPS, self-signed cert, TLS pinning),
 #      driven by PlayTouchAPI / StreamReceiver / PlaySession from the app's Core sources; also the JPEG (minimal) path.
+# 3b. remote keyboard: PlaySession.sendText / status.keyboard against a fake game text field behind the real host.py; index.html kbDiff via node.
 # Uses private ports 19482 (FrameTap), 19483 (HTTPS), 19484 (HTTP) so a running bridge is not disturbed.
 set -e
 cd "$(dirname "$0")/../.."
@@ -20,6 +21,7 @@ if command -v node >/dev/null; then
 else
   echo "skip: node not found, index.html hvcC check not run"
 fi
+if command -v node >/dev/null; then node ios/tests/textdiff_check.mjs || status=1; fi   # index.html remote-keyboard diff (same vectors as TextDiff)
 
 ./build/frametap_server $TOKEN 40 2>build/frametap_server.log &
 FT=$!
@@ -53,6 +55,8 @@ check(len(moves) == 1 and abs(moves[0]['x'] - 0.15) < 1e-9, 'five queued moves c
 check(all(set(e) == {'id', 'phase', 'x', 'y'} for e in events), 'event JSON has exactly id/phase/x/y')
 check(any(r['op'] in ('status', 'keepalive') for r in full), 'status polling reached host')
 check(full[-1]['op'] == 'reset', 'host saw reset on pause/shutdown')
+texts = [r['text'] for r in full if r['op'] == 'text']
+check(texts == [{'insert': 'ey', 'backspace': 1, 'submit': False}, {'insert': '', 'backspace': 0, 'submit': True}, {'insert': 'late', 'backspace': 0, 'submit': False}], 'host saw the text ops in order, normalized (hi -> hey: backspace 1 + insert "ey"; submit; late)')
 mn = json.load(open('build/ios_record_min.json')) if __import__('os').path.exists('build/ios_record_min.json') else []
 if mn:
     check([e['phase'] for r in mn if r['op'] == 'touch' for e in r['events']] == ['down', 'up'], 'minimal: touch down/up reached host')

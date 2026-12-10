@@ -31,6 +31,8 @@
 "Hide" = "隱藏";
 "Video codec" = "影像編碼";
 "%d fingers · LAN" = "%d 指 · 區網";
+"Hide keyboard" = "收起鍵盤";
+"Show keyboard" = "顯示鍵盤";
 "Open the game window on the Mac" = "請先在 Mac 上開啟遊戲視窗";
 
 /* 錯誤 */

@@ -133,6 +133,19 @@ def apply_settings(value):
     return wanted
 
 
+TEXT_LIMIT = 512   # UTF-16 code units per text op; TouchBridge.m enforces the same limits
+
+
+def validate_text(req):
+    """{"op":"text","insert":str,"backspace":int,"submit":bool} -> only these keys are forwarded to the game."""
+    insert, backspace, submit = req.get('insert', ''), req.get('backspace', 0), req.get('submit', False)
+    if not isinstance(insert, str) or type(backspace) is not int or type(submit) is not bool:
+        raise ValueError('Invalid text request')
+    if len(insert.encode('utf-16-le', 'surrogatepass')) // 2 > TEXT_LIMIT or not 0 <= backspace <= TEXT_LIMIT:
+        raise ValueError('Text request out of range')
+    return {'op': 'text', 'insert': insert, 'backspace': backspace, 'submit': submit}
+
+
 def native(req):
     with native_lock, socket.create_connection(('127.0.0.1', NATIVE_PORT), timeout=2) as conn:
         conn.sendall((json.dumps({**req, 'token': TOKEN}) + '\n').encode())
@@ -497,8 +510,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(count))
             if self.path == '/settings':
                 return self.reply(200, {'settings': apply_settings(req)})
-            if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive'):
+            if not isinstance(req, dict) or req.get('op') not in ('touch', 'reset', 'status', 'keepalive', 'text'):
                 raise ValueError('Invalid operation')
+            if req['op'] == 'text':
+                req = validate_text(req)
             result = native(req)
             return self.reply(400 if 'error' in result else 200, result)
         except (ValueError, OSError) as error:

@@ -19,7 +19,10 @@ TOKEN = 'a' * 64
 host.TOKEN = TOKEN
 host.BUILD = Path(tempfile.mkdtemp())
 host.VIDEO_PORT = 19492   # private port: never talk to a real game's FrameTap on 19472
+host.NATIVE_PORT = 19493  # private port: never talk to a real game's touch bridge on 19471
 controls = []
+native_requests = []      # what the fake touch bridge received (token included, like the real one)
+FAKE_KEYBOARD = {'active': True, 'text': 'abc', 'secure': False, 'keyboardType': 7, 'returnKeyType': 9}
 
 
 def packet(ptype, pts, payload):
@@ -45,6 +48,23 @@ def fake_game():
         time.sleep(0.01)
 
 
+def fake_native_bridge():
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(('127.0.0.1', host.NATIVE_PORT))
+    server.listen(4)
+    while True:
+        conn, _ = server.accept()
+        with conn:
+            req = json.loads(conn.makefile('rb').readline())
+            native_requests.append(req)
+            reply = {'ok': True, 'windowReady': 1, 'width': 1280, 'height': 720, 'active': [], 'keyboard': FAKE_KEYBOARD}
+            if req.get('op') == 'text' and req.get('insert') == 'FAIL':
+                reply = {'error': 'No text field is focused'}
+            conn.sendall(json.dumps(reply).encode())
+
+
+threading.Thread(target=fake_native_bridge, daemon=True).start()
 threading.Thread(target=fake_game, daemon=True).start()
 threading.Thread(target=host.stream.run, daemon=True).start()
 server = host.http.server.ThreadingHTTPServer(('127.0.0.1', 0), host.Handler)
@@ -102,3 +122,51 @@ for bad in ('av1', '', 5, None):
         pass
 host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'h264'})
 print('PASS: relay framing, auth, keyframe-on-connect, idle pause, settings mapping, codec setting')
+
+
+# --- remote keyboard: op "text" through POST /input (same auth / size / origin checks), status.keyboard through /health ---
+def post(path, body, token=TOKEN, headers=None):
+    c = http.client.HTTPConnection('127.0.0.1', host.PORT, timeout=5)
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    c.request('POST', path, raw, {'X-PlayTouch-Token': token, 'Content-Type': 'application/json', **(headers or {})} if token else {})
+    r = c.getresponse()
+    data = json.loads(r.read() or b'{}')
+    c.close()
+    return r.status, data
+
+
+native_requests.clear()
+status, data = post('/input', {'op': 'text', 'insert': 'héllo 你好 😀', 'backspace': 3, 'submit': True})
+assert status == 200 and data['keyboard'] == FAKE_KEYBOARD, (status, data)
+assert native_requests == [{'op': 'text', 'insert': 'héllo 你好 😀', 'backspace': 3, 'submit': True, 'token': TOKEN}], native_requests
+native_requests.clear()
+status, data = post('/input', {'op': 'text', 'insert': 'x'})   # missing fields default to backspace 0 / submit false
+assert status == 200 and native_requests[0] == {'op': 'text', 'insert': 'x', 'backspace': 0, 'submit': False, 'token': TOKEN}, native_requests
+native_requests.clear()
+status, data = post('/input', {'op': 'text', 'backspace': 512, 'insert': '😀' * 256, 'junk': 'dropped'})   # exactly 512 UTF-16 units
+assert status == 200 and 'junk' not in native_requests[0], (status, native_requests)
+for bad in ({'op': 'text', 'insert': 'x' * 513}, {'op': 'text', 'insert': '😀' * 257}, {'op': 'text', 'backspace': 513}, {'op': 'text', 'backspace': -1},
+            {'op': 'text', 'backspace': 1.5}, {'op': 'text', 'backspace': True}, {'op': 'text', 'insert': 5}, {'op': 'text', 'submit': 1}, {'op': 'text', 'insert': ['a']}):
+    native_requests.clear()
+    status, data = post('/input', bad)
+    assert status == 400 and 'error' in data and not native_requests, (bad, status, data)
+status, data = post('/input', {'op': 'text', 'insert': '\ud800'})   # lone surrogate: counted, forwarded or refused, but never a crash
+assert status in (200, 400), status
+status, data = post('/input', {'op': 'text', 'insert': 'FAIL'})      # the game has no focused text field -> its error comes back as 400
+assert status == 400 and data == {'error': 'No text field is focused'}, (status, data)
+status, data = post('/input', {'op': 'text', 'insert': 'x'}, token='b' * 64)
+assert status == 403, status
+status, data = post('/input', {'op': 'text', 'insert': 'x'}, token=None)
+assert status == 403, status
+status, data = post('/input', {'op': 'text', 'insert': 'x'}, headers={'Origin': 'https://evil.example'})
+assert status == 403, status
+status, data = post('/input', b'{"op":"text","insert":"' + b'x' * 17000 + b'"}')
+assert status == 400, status   # request size cap (16000 bytes) still applies
+status, data = post('/input', {'op': 'type'})
+assert status == 400, status   # unknown ops are still refused
+get_c, h = get('/health')
+health = json.loads(h.read())
+assert h.status == 200 and health['keyboard'] == FAKE_KEYBOARD, health
+print('PASS: text op passthrough (validation, defaults, limits, auth/origin/size, game error -> 400), keyboard state in /health')
+sys.stdout.flush()
+os._exit(0)   # daemon server threads still hold sockets: skip interpreter teardown (it can abort on a stderr lock)
