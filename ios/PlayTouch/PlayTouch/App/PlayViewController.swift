@@ -13,6 +13,7 @@ final class PlayViewController: UIViewController {
     private let handle = UIButton(type: .system)
     private let panel = UIView()
     private let statusLabel = UILabel()
+    private let panelScroll = UIScrollView()
     private let codecControl = UISegmentedControl(items: ["H.264", "HEVC"])
     private let codecCaption = UILabel()
     private var keyboard: RemoteKeyboard!
@@ -22,14 +23,14 @@ final class PlayViewController: UIViewController {
     private var exited = false
     private var settingCodec = false
     private let debugOverlay = DebugOverlay()
-    private let debugButton = UIButton(type: .system)
+    private let debugButton = IconToggle()
     private var debugTimer: Timer?
     private let pad = GamepadBridge()                  // iPhone 接的手把 -> 遊戲
     private let haptics = HapticsPlayer()               // 遊戲的震動 -> 手機 / 手把
-    private let hapticsButton = UIButton(type: .system)
+    private let hapticsButton = IconToggle()
     private let padLabel = UILabel()
     private static let hapticsKey = "playtouch.haptics"   // 預設開
-    private let audioButton = UIButton(type: .system), muteButton = UIButton(type: .system), micButton = UIButton(type: .system)   // 聲音（預設開）/ Mac 靜音（預設關）
+    private let audioButton = IconToggle(), muteButton = IconToggle(), micButton = IconToggle()   // 聲音（預設開）/ Mac 靜音（預設關）
     private static let audioKey = "playtouch.audio", muteKey = "playtouch.muteMac", autoKey = "playtouch.autoQuality"
     private static let debugKey = "playtouch.debug"
     // 串流畫質：fps / 寬度 / 位元率三個選單（full 模式）
@@ -85,7 +86,10 @@ final class PlayViewController: UIViewController {
         super.viewDidLayoutSubviews()
         let scale = view.window?.screen.scale ?? view.traitCollection.displayScale
         session.setViewport(Viewport.pixels(size: view.bounds.size, scale: scale))
-        if panelLeading != nil { applyPanelOrigin() }
+        if panelLeading != nil {
+            panelScroll.isScrollEnabled = panelScroll.contentSize.height > panelScroll.bounds.height + 1   // 放得下就不攔手勢，整個面板可拖
+            applyPanelOrigin()
+        }
         if debugTrailing != nil { applyDebugInset() }
     }
 
@@ -202,49 +206,16 @@ final class PlayViewController: UIViewController {
         statusLabel.textColor = .white
         statusLabel.numberOfLines = 2
         statusLabel.text = NSLocalizedString("Connecting…", comment: "")
-        statusLabel.widthAnchor.constraint(equalToConstant: 190).isActive = true
 
+        // 設定頁用的控制項（影像編碼、fps / 寬度 / 位元率、手把與震動狀態）
         codecCaption.text = NSLocalizedString("Video codec", comment: "")
-        codecCaption.font = .systemFont(ofSize: 11)
-        codecCaption.textColor = .lightGray
         codecControl.selectedSegmentIndex = 0
         codecControl.isEnabled = false
         codecControl.addAction(UIAction { [weak self] _ in self?.codecChanged() }, for: .valueChanged)
         if !VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { codecControl.setEnabled(false, forSegmentAt: 1) }
-
-        padLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        padLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         padLabel.textColor = .lightGray
-        padLabel.numberOfLines = 2
-        var hapticConfig = UIButton.Configuration.tinted()
-        hapticConfig.buttonSize = .small
-        hapticConfig.baseForegroundColor = .white
-        hapticConfig.baseBackgroundColor = .white
-        hapticsButton.configuration = hapticConfig
-        hapticsButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.setHaptics(!self.hapticsOn)
-        }, for: .touchUpInside)
-        setHaptics(hapticsOn)
-        for b in [audioButton, muteButton, micButton] {
-            var c = UIButton.Configuration.tinted()
-            c.buttonSize = .small
-            c.baseForegroundColor = .white
-            c.baseBackgroundColor = .white
-            b.configuration = c
-        }
-        audioButton.addAction(UIAction { [weak self] _ in self.map { $0.setAudio(!$0.audioOn) } }, for: .touchUpInside)
-        muteButton.addAction(UIAction { [weak self] _ in self.map { $0.setMuteMac(!$0.muteOn) } }, for: .touchUpInside)
-        micButton.addAction(UIAction { [weak self] _ in self.map { $0.session.setMic(!$0.session.micWanted) } }, for: .touchUpInside)
-        session.onAudioState = { [weak self] in self?.refreshMicButton() }
-        session.onAutoState = { [weak self] in self?.refreshStreamMenus(self?.session.settings) }
-        setAudio(audioOn)
-        setMuteMac(muteOn)
-        refreshMicButton()
-
-        let streamCaption = UILabel()
-        streamCaption.text = NSLocalizedString("Stream quality", comment: "")
-        streamCaption.font = .systemFont(ofSize: 11)
-        streamCaption.textColor = .lightGray
+        padLabel.numberOfLines = 0
         for b in [fpsButton, widthButton, bitrateButton] {
             var c = UIButton.Configuration.tinted()
             c.buttonSize = .small
@@ -254,14 +225,34 @@ final class PlayViewController: UIViewController {
             b.configuration = c
             b.showsMenuAsPrimaryAction = true
             b.isEnabled = false
+            b.widthAnchor.constraint(equalToConstant: 130).isActive = true
         }
-        let streamRow = UIStackView(arrangedSubviews: [fpsButton, widthButton, bitrateButton])
-        streamRow.axis = .horizontal
-        streamRow.spacing = 4
-        streamRow.distribution = .fillEqually
         refreshStreamMenus(nil)
 
-        func button(_ title: String, destructive: Bool = false, _ action: @escaping () -> Void) -> UIButton {   // 做完事就收起面板
+        // 面板上常用的小圖示（開關式的會依狀態變色 / 換圖示）
+        hapticsButton.onTap = { [weak self] in self.map { $0.setHaptics(!$0.hapticsOn) } }
+        audioButton.onTap = { [weak self] in self.map { $0.setAudio(!$0.audioOn) } }
+        muteButton.onTap = { [weak self] in self.map { $0.setMuteMac(!$0.muteOn) } }
+        micButton.onTap = { [weak self] in self.map { $0.session.setMic(!$0.session.micWanted) } }
+        debugButton.onTap = { [weak self] in self.map { $0.setDebugLevel(($0.session.debugLevel + 1) % 3) } }
+        session.onAudioState = { [weak self] in self?.refreshMicButton() }
+        session.onAutoState = { [weak self] in self?.refreshStreamMenus(self?.session.settings) }
+        setHaptics(hapticsOn)
+        setAudio(audioOn)
+        setMuteMac(muteOn)
+        refreshMicButton()
+        let releaseItem = IconToggle(symbol: "hand.raised.fill", text: NSLocalizedString("Release", comment: ""), label: NSLocalizedString("Release touches", comment: ""))
+        releaseItem.onTap = { [weak self] in Task { await self?.session.releaseAll() }; self?.collapsePanel() }
+        let reconnectItem = IconToggle(symbol: "arrow.clockwise", text: NSLocalizedString("Reconnect", comment: ""), label: NSLocalizedString("Reconnect", comment: ""))
+        reconnectItem.onTap = { [weak self] in self?.reconnect(); self?.collapsePanel() }
+        let settingsItem = IconToggle(symbol: "gearshape.fill", text: NSLocalizedString("Settings", comment: ""), label: NSLocalizedString("Settings", comment: ""))
+        settingsItem.onTap = { [weak self] in self?.openSettings() }
+        let iconRow = UIStackView(arrangedSubviews: [releaseItem, reconnectItem, audioButton, muteButton, micButton, hapticsButton, debugButton, settingsItem])
+        iconRow.axis = .horizontal
+        iconRow.spacing = 2
+        iconRow.distribution = .fillEqually
+
+        func textRow(_ title: String, destructive: Bool = false, _ action: @escaping () -> Void) -> UIButton {   // 做完事就收起面板
             var c = UIButton.Configuration.tinted()
             c.title = title
             c.baseForegroundColor = destructive ? .systemRed : .white
@@ -271,44 +262,110 @@ final class PlayViewController: UIViewController {
             b.addAction(UIAction { [weak self] _ in action(); self?.collapsePanel() }, for: .touchUpInside)
             return b
         }
-        var rows: [UIView] = [
-            statusLabel,
-            button(NSLocalizedString("Release touches", comment: "")) { [weak self] in Task { await self?.session.releaseAll() } },
-            button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
-            debugButton,
-            hapticsButton, padLabel,
-            audioButton, muteButton, micButton,
-            codecCaption, codecControl,
-            streamCaption, streamRow,
-        ]
+        var rows: [UIView] = [statusLabel, iconRow]
         if daemon != nil {   // 從遊戲庫進來：回遊戲庫（遊戲繼續跑）或結束遊戲
-            rows.append(button(NSLocalizedString("Back to game library", comment: "")) { [weak self] in self?.leave(nil) })
-            rows.append(button(NSLocalizedString("End game", comment: ""), destructive: true) { [weak self] in self?.confirmEndGame() })
+            let leaveRow = UIStackView(arrangedSubviews: [
+                textRow(NSLocalizedString("Back to game library", comment: "")) { [weak self] in self?.leave(nil) },
+                textRow(NSLocalizedString("End game", comment: ""), destructive: true) { [weak self] in self?.confirmEndGame() },
+            ])
+            leaveRow.axis = .horizontal
+            leaveRow.spacing = 8
+            leaveRow.distribution = .fillEqually
+            rows.append(leaveRow)
         } else {
-            rows.append(button(NSLocalizedString("Disconnect", comment: ""), destructive: true) { [weak self] in self?.leave(nil) })
+            rows.append(textRow(NSLocalizedString("Disconnect", comment: ""), destructive: true) { [weak self] in self?.leave(nil) })
         }
-        rows.append(button(NSLocalizedString("Hide", comment: "")) { [weak self] in self?.togglePanel() })
         let stack = UIStackView(arrangedSubviews: rows)
         stack.axis = .vertical
         stack.spacing = 8
         stack.alignment = .fill
         stack.translatesAutoresizingMaskIntoConstraints = false
-        panel.addSubview(stack)
+        // 面板太高（橫向 iPhone 的高度有限）就在裡面捲動，不會被切掉
+        panelScroll.showsVerticalScrollIndicator = false
+        panelScroll.alwaysBounceVertical = false
+        panelScroll.delaysContentTouches = false
+        panelScroll.translatesAutoresizingMaskIntoConstraints = false
+        panelScroll.addSubview(stack)
+        panel.addSubview(panelScroll)
         panelLeading = panel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 60)
         panelTop = panel.topAnchor.constraint(equalTo: view.topAnchor, constant: 6)
         if let a = UserDefaults.standard.array(forKey: Self.panelPosKey) as? [Double], a.count == 2 { panelOrigin = CGPoint(x: a[0], y: a[1]) }
         let panelPan = UIPanGestureRecognizer(target: self, action: #selector(panelPanned(_:)))
-        panel.addGestureRecognizer(panelPan)   // 在面板任何地方拖都能移動（按鈕上一開始拖就會取消按鈕）
+        panel.addGestureRecognizer(panelPan)   // 在面板任何地方拖都能移動（按鈕上一開始拖就會取消按鈕）；內容在捲動時由捲動優先
+        let content = panelScroll.contentLayoutGuide, frame = panelScroll.frameLayoutGuide
+        let fitContent = panelScroll.heightAnchor.constraint(equalTo: content.heightAnchor)
+        fitContent.priority = .init(750)
+        let preferredWidth = panelScroll.widthAnchor.constraint(equalToConstant: 372)
+        preferredWidth.priority = .init(999)
         NSLayoutConstraint.activate([
             handle.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
             handle.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
             handle.widthAnchor.constraint(equalToConstant: 44), handle.heightAnchor.constraint(equalToConstant: 32),
             panelLeading, panelTop,
-            stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12),
+            panel.heightAnchor.constraint(lessThanOrEqualTo: view.heightAnchor, constant: -12),
+            panel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -12),
+            panelScroll.topAnchor.constraint(equalTo: panel.topAnchor, constant: 12),
+            panelScroll.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -12),
+            panelScroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 12),
+            panelScroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12),
+            fitContent, preferredWidth,
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.widthAnchor.constraint(equalTo: frame.widthAnchor),
         ])
+    }
+
+    // MARK: 設定頁（影像編碼 / 串流畫質 / 手把狀態；內容多，可捲動）
+    private lazy var settingsNav: UINavigationController = {
+        func caption(_ s: String) -> UILabel {
+            let l = UILabel()
+            l.text = s
+            l.font = .systemFont(ofSize: 13, weight: .semibold)
+            l.textColor = .lightGray
+            return l
+        }
+        func note(_ s: String) -> UILabel {
+            let l = UILabel()
+            l.text = s
+            l.font = .systemFont(ofSize: 12)
+            l.textColor = .gray
+            l.numberOfLines = 0
+            return l
+        }
+        func row(_ title: String, _ control: UIView) -> UIStackView {
+            let l = UILabel()
+            l.text = title
+            l.font = .systemFont(ofSize: 15)
+            l.textColor = .white
+            let s = UIStackView(arrangedSubviews: [l, UIView(), control])
+            s.axis = .horizontal
+            s.alignment = .center
+            return s
+        }
+        let vc = SettingsViewController(rows: [
+            caption(NSLocalizedString("Video codec", comment: "")), codecControl,
+            caption(NSLocalizedString("Stream quality", comment: "")),
+            row(NSLocalizedString("Frame rate", comment: ""), fpsButton),
+            row(NSLocalizedString("Width", comment: ""), widthButton),
+            row(NSLocalizedString("Bitrate", comment: ""), bitrateButton),
+            note(NSLocalizedString("For 120 fps, restart the game from the library with 120 fps selected.", comment: "")),
+            note(NSLocalizedString("With Auto, width and bitrate follow the network.", comment: "")),
+            caption(NSLocalizedString("Controller & haptics", comment: "")), padLabel,
+        ])
+        vc.title = NSLocalizedString("Settings", comment: "")
+        let nav = UINavigationController(rootViewController: vc)
+        nav.modalPresentationStyle = .fullScreen
+        return nav
+    }()
+
+    private func openSettings() {
+        collapsePanel()
+        padLabel.text = session.padSummary()
+        guard presentedViewController == nil else { return }
+        present(settingsNav, animated: true)
+        Task { await syncCodec() }
     }
 
     // MARK: 除錯資訊（右上角；面板裡的按鈕在 關 / 一行 / 完整 之間切換，記在 UserDefaults）
@@ -323,15 +380,6 @@ final class PlayViewController: UIViewController {
             debugTrailing, debugTop,
             debugOverlay.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
         ])
-        var cfg = UIButton.Configuration.tinted()
-        cfg.buttonSize = .small
-        cfg.baseForegroundColor = .white
-        cfg.baseBackgroundColor = .white
-        debugButton.configuration = cfg
-        debugButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.setDebugLevel((self.session.debugLevel + 1) % 3)
-        }, for: .touchUpInside)
         setDebugLevel(min(2, max(0, UserDefaults.standard.integer(forKey: Self.debugKey))))
     }
 
@@ -339,7 +387,9 @@ final class PlayViewController: UIViewController {
         session.debugLevel = level
         UserDefaults.standard.set(level, forKey: Self.debugKey)
         let names = [NSLocalizedString("off", comment: ""), NSLocalizedString("one line", comment: ""), NSLocalizedString("full", comment: "")]
-        debugButton.configuration?.title = String(format: NSLocalizedString("Debug info: %@", comment: ""), names[level])
+        debugButton.set(symbol: level == 2 ? "ladybug.fill" : "ladybug", on: level > 0,
+                        text: level == 0 ? NSLocalizedString("Debug", comment: "") : names[level],
+                        label: String(format: NSLocalizedString("Debug info: %@", comment: ""), names[level]))
         debugOverlay.isHidden = level == 0
         debugTimer?.invalidate()
         debugTimer = nil
@@ -360,7 +410,8 @@ final class PlayViewController: UIViewController {
     private func setHaptics(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.hapticsKey)
         session.hapticsEnabled = on
-        hapticsButton.configuration?.title = NSLocalizedString(on ? "Vibration: on" : "Vibration: off", comment: "")
+        hapticsButton.set(symbol: on ? "iphone.radiowaves.left.and.right" : "iphone.slash", on: on, text: NSLocalizedString("Vibration", comment: ""),
+                          label: NSLocalizedString(on ? "Vibration: on" : "Vibration: off", comment: ""))
     }
 
     // MARK: 遊戲聲音（Mac -> 手機，預設開）與 Mac 靜音（預設關）：記在 UserDefaults
@@ -370,26 +421,28 @@ final class PlayViewController: UIViewController {
     private func setAudio(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.audioKey)
         session.setAudio(on)
-        audioButton.configuration?.title = NSLocalizedString(on ? "Sound: on" : "Sound: off", comment: "")
+        audioButton.set(symbol: on ? "speaker.wave.2.fill" : "speaker.slash.fill", on: on, text: NSLocalizedString("Sound", comment: ""),
+                        label: NSLocalizedString(on ? "Sound: on" : "Sound: off", comment: ""))
     }
 
     private func setMuteMac(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: Self.muteKey)
         session.setMuteMac(on)
-        muteButton.configuration?.title = NSLocalizedString(on ? "Mute Mac: on" : "Mute Mac: off", comment: "")
+        muteButton.set(symbol: on ? "laptopcomputer.slash" : "laptopcomputer", on: on, text: NSLocalizedString("Mute Mac", comment: ""),
+                       label: NSLocalizedString(on ? "Mute Mac: on" : "Mute Mac: off", comment: ""))
     }
 
     /// 麥克風：預設關、不記住；開了才會請求權限並把手機的聲音送進遊戲
     private func refreshMicButton() {
         let on = session.micWanted
-        micButton.configuration?.title = NSLocalizedString(on ? "Microphone: on" : "Microphone: off", comment: "")
+        micButton.set(symbol: on ? "mic.fill" : "mic.slash.fill", on: on, text: NSLocalizedString("Mic", comment: ""),
+                      label: NSLocalizedString(on ? "Microphone: on" : "Microphone: off", comment: ""))
     }
 
     private func togglePanel() {
         panel.isHidden.toggle()
         handle.alpha = panel.isHidden ? 0.35 : 0.9
         if !panel.isHidden {
-            padLabel.text = session.padSummary()
             view.layoutIfNeeded()
             applyPanelOrigin()
             Task { await syncCodec() }
@@ -629,5 +682,82 @@ private final class PaddedLabel: UILabel {
     override func textRect(forBounds bounds: CGRect, limitedToNumberOfLines n: Int) -> CGRect {
         let r = super.textRect(forBounds: bounds.inset(by: inset), limitedToNumberOfLines: n)
         return CGRect(x: r.origin.x - inset.left, y: r.origin.y - inset.top, width: r.width + inset.left + inset.right, height: r.height + inset.top + inset.bottom)
+    }
+}
+
+/// 面板上的小圖示按鈕：圖示 + 一行小字；開 / 關用顏色和圖示區分。
+private final class IconToggle: UIStackView {
+    private let button = UIButton(type: .system)
+    private let caption = UILabel()
+    var onTap: (() -> Void)?
+
+    init(symbol: String? = nil, text: String = "", label: String = "") {
+        super.init(frame: .zero)
+        axis = .vertical
+        alignment = .fill
+        spacing = 2
+        button.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        button.addAction(UIAction { [weak self] _ in self?.onTap?() }, for: .touchUpInside)
+        caption.font = .systemFont(ofSize: 10)
+        caption.textAlignment = .center
+        caption.adjustsFontSizeToFitWidth = true
+        caption.minimumScaleFactor = 0.7
+        addArrangedSubview(button)
+        addArrangedSubview(caption)
+        if let symbol { set(symbol: symbol, on: true, text: text, label: label) }
+    }
+    required init(coder: NSCoder) { fatalError() }
+
+    func set(symbol: String, on: Bool, text: String, label: String) {
+        var c = UIButton.Configuration.tinted()
+        c.image = UIImage(systemName: symbol) ?? UIImage(systemName: "questionmark.circle")
+        c.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        c.cornerStyle = .medium
+        c.baseForegroundColor = on ? .white : .systemGray
+        c.baseBackgroundColor = on ? .white : .systemGray
+        button.configuration = c
+        button.accessibilityLabel = label
+        caption.text = text
+        caption.textColor = on ? .white : .systemGray
+    }
+}
+
+/// 設定頁：把傳進來的列依序排進可捲動的直向清單。
+private final class SettingsViewController: UIViewController {
+    private let rows: [UIView]
+    init(rows: [UIView]) {
+        self.rows = rows
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        overrideUserInterfaceStyle = .dark
+        view.backgroundColor = UIColor(white: 0.09, alpha: 1)
+        navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
+        let scroll = UIScrollView()
+        scroll.alwaysBounceVertical = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
+        let stack = UIStackView(arrangedSubviews: rows)
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        let margin: CGFloat = 20
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -24),
+            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: margin),
+            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -margin),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: margin),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -margin),
+        ])
     }
 }

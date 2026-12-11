@@ -110,3 +110,17 @@
 "No microphone input available." = "找不到可用的麥克風。";
 "Microphone access is off. Allow it in Settings." = "麥克風權限是關的，請到「設定」允許。";
 "The game could not open its microphone input." = "遊戲端沒辦法接上麥克風輸入。";
+
+/* 遊玩面板（精簡版）與設定頁 */
+"Release" = "放開觸控";
+"Vibration" = "震動";
+"Sound" = "聲音";
+"Mute Mac" = "Mac 靜音";
+"Mic" = "麥克風";
+"Debug" = "除錯";
+"Settings" = "設定";
+"Frame rate" = "幀率";
+"Width" = "寬度";
+"Bitrate" = "位元率";
+"With Auto, width and bitrate follow the network." = "寬度與位元率選「自動」時，會依網路狀況自動調整。";
+"Controller & haptics" = "手把與震動";
