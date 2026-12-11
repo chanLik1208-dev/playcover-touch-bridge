@@ -51,6 +51,13 @@ final class PlaySession {
     var viewMetrics: () -> (view: CGSize, scale: CGFloat, content: CGRect) = { (.zero, 1, .zero) }   // 由畫面層提供（點）
     private let debugID = "ios-" + String(UUID().uuidString.prefix(6)).lowercased()
 
+    // 自適應畫質（預設自動；使用者手動選位元率 / 寬度就關掉）
+    private(set) var autoOn = false
+    private(set) var autoQuality: AutoQuality?
+    private var autoCodec = ""
+    private var autoApplying = false
+    var onAutoState: (() -> Void)?
+
     // 遊戲聲音（Mac -> iPhone，不經過遊戲）與「Mac 靜音」
     let audioPlayer = AudioPlayer()
     private(set) var hostHasAudio = false               // /settings 的 audio：host 有聲音輔助程式
@@ -171,6 +178,7 @@ final class PlaySession {
         tasks.append(Task { [weak self] in await self?.pollLoop() })
         tasks.append(Task { [weak self] in await self?.statsLoop() })
         tasks.append(Task { [weak self] in await self?.debugLoop() })
+        if mode == .full { tasks.append(Task { [weak self] in await self?.autoLoop() }) }
         applyAudioState()
         switch mode {
         case .full: tasks.append(Task { [weak self] in await self?.streamLoop() })
@@ -222,9 +230,9 @@ final class PlaySession {
         var tick = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard connected, debugLevel > 0 || (audioWanted && hostHasAudio) else { continue }
+            guard connected, debugLevel > 0 || (audioWanted && hostHasAudio) || (autoOn && mode == .full) else { continue }
             tick += 1
-            if debugLevel == 0, tick % 4 != 1 { continue }   // 只有聲音需要時鐘對齊：每 2 秒一次就夠
+            if debugLevel == 0, tick % 2 != 0 { continue }   // 只有聲音 / 自動畫質需要 RTT 和時鐘對齊：每秒一次就夠
             let t0 = nowMicros()
             if let r = try? await api.ping() {
                 debug.addPing(ClockSample(t0: t0, t1: nowMicros(), server: r.nowUs), ptsBaseUs: r.ptsBaseUs ?? 0)
@@ -300,6 +308,13 @@ final class PlaySession {
 
     /// POST /settings。host 會用新設定重建編碼器並送出新的 config + 關鍵幀（codec 變了也一樣）。
     func apply(_ s: StreamSettings) async throws {
+        var s = s
+        if autoOn, var q = autoQuality, s.codec != autoCodec {   // 換 codec：自動畫質從那個 codec 的預設位元率重新開始
+            autoCodec = s.codec
+            q.reset(startBitrate: s.codec == "hevc" ? 20 : 25)
+            autoQuality = q
+            s.bitrate = q.bitrate; s.width = q.width
+        }
         let applied = try await api.postSettings(s)
         settings = applied
         targetFPS = applied.fps
@@ -336,6 +351,58 @@ final class PlaySession {
     /// 還有文字操作在路上（這時候不要用 host 回報的文字覆蓋本地文字）
     var hasPendingText: Bool { textSending || !textQueue.isEmpty }
 
+
+    // MARK: 自適應畫質
+    /// UI 的「自動」。開：控制器從 codec 的預設位元率 / 原生寬度開始；關：之後只有使用者手動選的值。
+    func setAuto(_ on: Bool) {
+        guard on != autoOn || (on && autoQuality == nil) else { return }
+        autoOn = on
+        autoQuality = nil
+        onAutoState?()
+    }
+
+    /// 手機原生寬度（像素，橫向的長邊）；還不知道就 0
+    private var nativePixels: Int { max(viewport?.w ?? 0, viewport?.h ?? 0) }
+
+    /// 每秒一次：收集健康度 -> 控制器 -> 有變就 POST /settings（暫時值，host 不存檔）
+    private func autoLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard autoOn, mode == .full, connected, let current = settings, !autoApplying else { continue }
+            if autoQuality == nil {
+                autoCodec = current.codec
+                var q = AutoQuality(startBitrate: current.codec == "hevc" ? 20 : 25, nativeWidth: nativePixels)
+                if (current.bitrate != 0 && current.bitrate != q.bitrate) || ![0, 2560].contains(current.width) { await applyAuto(&q, current) }   // 之前手動留下的值：換回自動的起點
+                autoQuality = q
+                onAutoState?()
+            }
+            guard var q = autoQuality else { continue }
+            q.nativeWidth = nativePixels
+            let sample = debug.health(targetKbps: q.bitrate * 1000, targetFps: targetFPS)
+            let changed = q.update(sample, now: ProcessInfo.processInfo.systemUptime)
+            if changed { await applyAuto(&q, current) }
+            autoQuality = q
+            if changed { onAutoState?() }
+        }
+    }
+
+    private func applyAuto(_ q: inout AutoQuality, _ current: StreamSettings) async {
+        var next = current
+        next.bitrate = q.bitrate
+        next.width = q.width
+        autoApplying = true
+        defer { autoApplying = false }
+        if let applied = try? await api.postSettings(next, auto: true) {
+            settings = applied
+            streamWidth = applied.width
+        }
+    }
+
+    /// 除錯行：auto: 18 Mbps 2560px — 原因
+    func autoSummary() -> String {
+        guard autoOn, mode == .full, let q = autoQuality else { return "" }
+        return "\n" + q.summary(pixels: streamSize?.w ?? hostSizes?.encoded?.w ?? 0)
+    }
 
     // MARK: 遊戲聲音（GET /audio）與 Mac 靜音（POST /mute 的租約）
     func setAudio(_ on: Bool) { audioWanted = on; applyAudioState() }

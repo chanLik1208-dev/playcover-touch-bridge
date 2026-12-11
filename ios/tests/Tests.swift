@@ -717,6 +717,37 @@ func audioDecodeTests(_ path: String) {
     check(AudioConfig.parse(Data("{}".utf8)) == nil, "bad config rejected")
 }
 
+// MARK: - 自適應畫質：和 index.html 的 AUTOQ 區塊共用 ios/tests/adaptive_vectors.json
+
+func autoQualityTests() {
+    struct Step: Decodable { var n: Int; var sample: [String: Double] }
+    struct Case: Decodable { var name: String; var start: Int; var max: Int?; var native: Int?; var steps: [Step]; var changes: [[Int]]; var final: [Int]; var reason: String }
+    struct V: Decodable { var cases: [Case] }
+    guard let data = FileManager.default.contents(atPath: "ios/tests/adaptive_vectors.json"), let v = try? JSONDecoder().decode(V.self, from: data) else {
+        check(false, "adaptive_vectors.json readable (run from the repo root)"); return
+    }
+    for c in v.cases {
+        var q = AutoQuality(startBitrate: c.start, maxBitrate: c.max ?? 50, nativeWidth: c.native ?? 0)
+        var changes: [[Int]] = []
+        var t = 0.0
+        for step in c.steps {
+            for _ in 0..<step.n {
+                let d = step.sample
+                let s = HealthSample(rttMs: d["rttMs"], rttBestMs: d["rttBestMs"], rxKbps: Int(d["rxKbps"] ?? 0), targetKbps: Int(d["targetKbps"] ?? 0),
+                                     rxFps: d["rxFps"] ?? 60, targetFps: Int(d["targetFps"] ?? 60), lateDelta: Int(d["lateDelta"] ?? 0), latencyMs: d["latencyMs"])
+                if q.update(s, now: t) { changes.append([Int(t), q.bitrate, q.width]) }
+                t += 1
+            }
+        }
+        check(changes == c.changes, "auto quality: \(c.name)")
+        check([q.bitrate, q.width] == c.final && q.reason.contains(c.reason), "auto quality: \(c.name) ends at \(q.summary(pixels: 2556))")
+    }
+    var q = AutoQuality(startBitrate: 25, nativeWidth: 2556)
+    check(q.summary(pixels: 2556) == "auto: 25 Mbps 2556px — start", "auto summary line format")
+    q.reset(startBitrate: 20)
+    check(q.bitrate == 20 && q.width == 0, "reset re-seeds the controller")
+}
+
 // MARK: - main
 
 @main
@@ -741,6 +772,7 @@ struct Main {
         } else {
             unitTests()
             padTests()
+            autoQualityTests()
             _ = codecTests()
         }
         print(failures == 0 ? "RESULT: PASS" : "RESULT: FAIL (\(failures))")

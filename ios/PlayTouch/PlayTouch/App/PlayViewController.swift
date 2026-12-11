@@ -30,7 +30,7 @@ final class PlayViewController: UIViewController {
     private let padLabel = UILabel()
     private static let hapticsKey = "playtouch.haptics"   // 預設開
     private let audioButton = UIButton(type: .system), muteButton = UIButton(type: .system), micButton = UIButton(type: .system)   // 聲音（預設開）/ Mac 靜音（預設關）
-    private static let audioKey = "playtouch.audio", muteKey = "playtouch.muteMac"
+    private static let audioKey = "playtouch.audio", muteKey = "playtouch.muteMac", autoKey = "playtouch.autoQuality"
     private static let debugKey = "playtouch.debug"
     // 串流畫質：fps / 寬度 / 位元率三個選單（full 模式）
     private let fpsButton = UIButton(type: .system), widthButton = UIButton(type: .system), bitrateButton = UIButton(type: .system)
@@ -236,6 +236,7 @@ final class PlayViewController: UIViewController {
         muteButton.addAction(UIAction { [weak self] _ in self.map { $0.setMuteMac(!$0.muteOn) } }, for: .touchUpInside)
         micButton.addAction(UIAction { [weak self] _ in self.map { $0.session.setMic(!$0.session.micWanted) } }, for: .touchUpInside)
         session.onAudioState = { [weak self] in self?.refreshMicButton() }
+        session.onAutoState = { [weak self] in self?.refreshStreamMenus(self?.session.settings) }
         setAudio(audioOn)
         setMuteMac(muteOn)
         refreshMicButton()
@@ -350,7 +351,7 @@ final class PlayViewController: UIViewController {
     private func refreshDebug() {
         let level = session.debugLevel
         guard level > 0 else { return }
-        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level) + "\n" + session.padSummary() + session.audioSummary()
+        debugOverlay.text = DebugText.render(session.debugSnapshot(), mac: session.macStats, mode: level) + "\n" + session.padSummary() + session.autoSummary() + session.audioSummary()
     }
 
     // MARK: 震動（遊戲 -> 手機 / 手把）：預設開，記在 UserDefaults
@@ -450,20 +451,34 @@ final class PlayViewController: UIViewController {
 
     // MARK: 串流畫質（fps / 寬度 / 位元率）
     private func refreshStreamMenus(_ s: StreamSettings?) {
-        func title(_ v: Int, _ unit: String, zero: String) -> String { v == 0 ? zero : "\(v) \(unit)" }
-        let native = NSLocalizedString("Native", comment: ""), auto = NSLocalizedString("Auto", comment: "")
+        func title(_ v: Int, _ unit: String) -> String { v == 0 ? NSLocalizedString("Auto", comment: "") : "\(v) \(unit)" }
         let fps = s?.fps ?? 60, width = s?.width ?? 0, bitrate = s?.bitrate ?? 0
-        func menu(_ button: UIButton, _ current: Int, _ choices: [Int], _ unit: String, zero: String, _ set: @escaping (inout StreamSettings, Int) -> Void) {
-            button.configuration?.title = title(current, unit, zero: zero)
+        let auto = session.autoOn
+        func menu(_ button: UIButton, _ current: Int, _ choices: [Int], _ unit: String, _ set: @escaping (inout StreamSettings, Int) -> Void) {
+            button.configuration?.title = title(current, unit)
             button.menu = UIMenu(children: choices.map { v in
-                UIAction(title: title(v, unit, zero: zero), state: v == current ? .on : .off) { [weak self] _ in self?.changeStream { set(&$0, v) } }
+                UIAction(title: title(v, unit), state: v == current ? .on : .off) { [weak self] _ in self?.changeStream { set(&$0, v) } }
             })
         }
-        menu(fpsButton, fps, Self.fpsChoices, "fps", zero: "-") { $0.fps = $1 }
+        menu(fpsButton, fps, Self.fpsChoices, "fps") { $0.fps = $1 }
         // 遊戲只在啟動時讀螢幕幀率：Mac 是 60Hz 時，遊戲跑到一半才選 120 不會生效
         fpsButton.menu = UIMenu(title: NSLocalizedString("For 120 fps, restart the game from the library with 120 fps selected.", comment: ""), children: fpsButton.menu?.children ?? [])
-        menu(widthButton, width, Self.widthChoices, "px", zero: native) { $0.width = $1 }
-        menu(bitrateButton, bitrate, Self.bitrateChoices, "Mbps", zero: auto) { $0.bitrate = $1 }
+        // 寬度 / 位元率：「自動」= 由自適應畫質控制（看網路狀況升降）；選任何固定值 = 手動，自動關掉
+        func autoMenu(_ button: UIButton, _ current: Int, _ choices: [Int], _ unit: String, _ set: @escaping (inout StreamSettings, Int) -> Void) {
+            button.configuration?.title = auto ? NSLocalizedString("Auto", comment: "") : title(current, unit)
+            button.menu = UIMenu(children: choices.map { v in
+                UIAction(title: title(v, unit), state: (v == 0 ? auto : (!auto && v == current)) ? .on : .off) { [weak self] _ in
+                    guard let self else { return }
+                    self.session.setAuto(false)   // 再選一次「自動」= 從頭開始
+                    if v == 0 { self.session.setAuto(true) }
+                    self.changeStream { if v == 0 { $0.bitrate = 0; $0.width = 0 } else { set(&$0, v) } }
+                    UserDefaults.standard.set(v == 0, forKey: Self.autoKey)
+                    self.refreshStreamMenus(self.session.settings)
+                }
+            })
+        }
+        autoMenu(widthButton, width, Self.widthChoices, "px") { $0.width = $1 }
+        autoMenu(bitrateButton, bitrate, Self.bitrateChoices, "Mbps") { $0.bitrate = $1 }
     }
 
     private func changeStream(_ edit: (inout StreamSettings) -> Void) {
@@ -485,6 +500,11 @@ final class PlayViewController: UIViewController {
     // MARK: codec
     private func syncCodec() async {
         guard let s = try? await session.refreshSettings() else { return }
+        // 自適應畫質預設開；但第一次（沒記錄）若 host 上留著舊版手動選的值就當作手動，不去動它
+        if UserDefaults.standard.object(forKey: Self.autoKey) == nil {
+            UserDefaults.standard.set(s.bitrate == 0 && [0, 2560].contains(s.width), forKey: Self.autoKey)
+        }
+        session.setAuto(UserDefaults.standard.bool(forKey: Self.autoKey))
         codecControl.selectedSegmentIndex = s.codec == "hevc" ? 1 : 0
         refreshStreamMenus(s)
     }

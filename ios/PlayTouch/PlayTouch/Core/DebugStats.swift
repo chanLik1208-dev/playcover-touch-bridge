@@ -148,7 +148,7 @@ final class DebugCounters: @unchecked Sendable {
     private let lock = NSLock()
     private var byteEvents: [(t: Double, n: Int)] = []
     private var packetTimes: [Double] = []
-    private var keyframes = 0, late = 0, decoderErrors = 0
+    private var keyframes = 0, late = 0, decoderErrors = 0, healthLateSeen = 0
     private var clock = ClockSync()
     private var ptsBase: Double = 0
     private var touch = RollingStats(capacity: 50)
@@ -156,7 +156,7 @@ final class DebugCounters: @unchecked Sendable {
 
     func reset() {
         lock.lock(); defer { lock.unlock() }
-        byteEvents = []; packetTimes = []; keyframes = 0; late = 0; decoderErrors = 0
+        byteEvents = []; packetTimes = []; keyframes = 0; late = 0; decoderErrors = 0; healthLateSeen = 0
         clock = ClockSync(); ptsBase = 0; touch = RollingStats(capacity: 50); latency = RollingStats(capacity: 100)
     }
 
@@ -189,6 +189,24 @@ final class DebugCounters: @unchecked Sendable {
         guard let offset = clock.offset else { return }
         let ms = latencyMicros(display: display, offset: offset, ptsBase: ptsBase, pts: ptsUs) / 1000
         if ms >= 0 && ms < 10_000 { latency.add(ms) }   // 負數或 10 秒以上 = 時鐘還沒對準 / 串流剛重啟，不採用
+    }
+
+    /// 自適應畫質每秒要的健康度。lateDelta = 自從上次呼叫以來新增的 late + decoder errors。
+    func health(targetKbps: Int, targetFps: Int, at t: Double = nowMicros()) -> HealthSample {
+        lock.lock(); defer { lock.unlock() }
+        var s = HealthSample()
+        let recent = clock.samples.suffix(3).map(\.rtt)
+        s.rttMs = StatMath.median(Array(recent)).map { $0 / 1000 }
+        s.rttBestMs = clock.rtt.map { $0 / 1000 }
+        s.rxKbps = Int((Double(byteEvents.filter { t - $0.t < 2_000_000 }.reduce(0) { $0 + $1.n }) * 8 / 1000 / 2).rounded())
+        s.targetKbps = targetKbps
+        s.rxFps = Double(packetTimes.filter { t - $0 < 2_000_000 }.count) / 2
+        s.targetFps = targetFps
+        let total = late + decoderErrors
+        s.lateDelta = max(0, total - healthLateSeen)
+        healthLateSeen = total
+        s.latencyMs = latency.count >= 5 ? latency.median : nil
+        return s
     }
 
     /// 聲音要在抵達後多久播，才會和影像一起（毫秒）：影像從擷取到顯示的延遲（中位數）減掉這批聲音已經在路上花的時間。

@@ -120,6 +120,20 @@ host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'hevc'})
 time.sleep(0.2)
 assert {'fps': 60, 'maxWidth': host.DEFAULT_SETTINGS['width'], 'bitrate': 20000000, 'codec': 'hevc'} in controls, controls
 assert json.loads((host.BUILD / 'stream-settings.json').read_text())['codec'] == 'hevc'
+# adaptive quality: any integer bitrate 0..50, {"auto": true} is applied but not saved
+saved_before = (host.BUILD / 'stream-settings.json').read_text()
+host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'hevc', 'bitrate': 18, 'width': 1920, 'auto': True})
+time.sleep(0.2)
+assert {'fps': 60, 'maxWidth': 1920, 'bitrate': 18000000, 'codec': 'hevc'} in controls, controls
+assert (host.BUILD / 'stream-settings.json').read_text() == saved_before, 'auto settings must not be persisted'
+assert host.stream_settings['bitrate'] == 18
+for bad_bitrate in (-1, 51, 2.5):
+    try:
+        host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'hevc', 'bitrate': bad_bitrate})
+        raise SystemExit('bitrate %r should be refused' % bad_bitrate)
+    except ValueError:
+        pass
+host.apply_settings({**host.DEFAULT_SETTINGS, 'codec': 'hevc'})
 older = {k: v for k, v in host.DEFAULT_SETTINGS.items() if k != 'codec'}
 assert host.apply_settings(older)['codec'] == 'hevc'
 for bad in ('av1', '', 5, None):

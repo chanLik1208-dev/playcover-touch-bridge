@@ -24,7 +24,8 @@ else
 fi
 if command -v node >/dev/null; then node ios/tests/viewport_check.mjs || status=1; fi   # index.html viewportPx (same vectors as Viewport.pixels)
 if command -v node >/dev/null; then node ios/tests/stats_check.mjs || status=1; fi   # index.html rolling stats / clock sync / latency (same vectors as StatMath, ClockSync)
-if command -v node >/dev/null; then node ios/tests/textdiff_check.mjs || status=1; fi   # index.html remote-keyboard diff (same vectors as TextDiff)
+if command -v node >/dev/null; then node ios/tests/textdiff_check.mjs || status=1; fi
+if command -v node >/dev/null; then node ios/tests/adaptive_check.mjs || status=1; fi   # index.html adaptive-quality controller (same vectors as AutoQuality.swift)   # index.html remote-keyboard diff (same vectors as TextDiff)
 
 # game audio: Audio.swift's encoder (selftest = a sine through the same AAC-ELD path as the live capture) -> the app's PacketParser + AACDecoder
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos14.0 Audio.swift -o build/audio 2>/dev/null && ./build/audio selftest 1 > build/audio_selftest.bin && ./build/ios_tests audio-decode build/audio_selftest.bin || status=1

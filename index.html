@@ -26,7 +26,7 @@ dialog{width:min(430px,92vw);max-height:calc(100dvh - 24px);overflow:auto;backgr
 <div id="presets"><button data-preset="fast">Responsive</button><button data-preset="balanced">Balanced</button><button data-preset="sharp">Sharp</button></div>
 <div class="fields"><label>Target FPS<select id="fps"><option>30</option><option>45</option><option selected>60</option></select></label><label>Image width<select id="width"><option value="640">640 px</option><option value="960" selected>960 px</option><option value="1280">1280 px</option><option value="1600">1600 px</option></select></label><label id="codecLabel" hidden>Video codec<select id="codec"><option value="h264" selected>H.264</option><option value="hevc">HEVC</option></select></label></div>
 <label for="quality"><span id="qualityName">Image quality</span> <output id="qualityValue">45%</output></label><input type="range" id="quality" min="20" max="90" step="5" value="45">
-<label id="bitrateLabel" hidden>Video bitrate<select id="bitrate"><option value="0" selected>Auto (20 Mbit/s HEVC, 25 H.264)</option><option value="5">5 Mbit/s</option><option value="10">10 Mbit/s</option><option value="20">20 Mbit/s</option><option value="30">30 Mbit/s</option><option value="50">50 Mbit/s</option></select></label>
+<label id="bitrateLabel" hidden>Video bitrate<select id="bitrate"><option value="0" selected>Auto (adaptive, starts at 20 HEVC / 25 H.264)</option><option value="5">5 Mbit/s</option><option value="10">10 Mbit/s</option><option value="20">20 Mbit/s</option><option value="30">30 Mbit/s</option><option value="50">50 Mbit/s</option></select></label>
 <label class="check"><input id="showTouches" type="checkbox" checked>Touch markers on Mac</label>
 <fieldset id="toolbarOptions"><legend>Toolbar</legend>
 <label for="barDirection">Layout</label><select id="barDirection"><option value="vertical">Vertical</option><option value="horizontal">Horizontal</option></select>
@@ -94,9 +94,39 @@ function Rolling(cap){const v=[];return{add(x){v.push(x);if(v.length>cap)v.shift
 // Samples {t0,t1,server} in microseconds: t0/t1 = client clock when the ping left / its reply arrived, server = the game clock when it answered.
 // The sample with the lowest RTT of the last 10 gives offset = server - (t0+t1)/2 (game clock = client clock + offset), error bound +-RTT/2.
 function ClockSync(){const s=[];return{add(x){s.push(x);if(s.length>10)s.shift()},best(){let b=null;for(const x of s)if(!b||x.t1-x.t0<=b.t1-b.t0)b=x;return b},
-offset(){const b=this.best();return b?b.server-(b.t0+b.t1)/2:null},rtt(){const b=this.best();return b?b.t1-b.t0:null},rttMedian(){return statMedian(s.map(x=>x.t1-x.t0))},count:()=>s.length}}
+offset(){const b=this.best();return b?b.server-(b.t0+b.t1)/2:null},rtt(){const b=this.best();return b?b.t1-b.t0:null},rttMedian(){return statMedian(s.map(x=>x.t1-x.t0))},recent(n){return s.slice(-n).map(x=>x.t1-x.t0)},count:()=>s.length}}
 function latencyUs(displayUs,offset,ptsBaseUs,pts){return displayUs+offset-(ptsBaseUs+pts)}   // pts + ptsBase = capture time on the game clock
 /*STATS-END*/
+/*AUTOQ-BEGIN*/
+// Adaptive quality ("auto"): once a second, congestion -> bitrate x0.7 (min 3 Mbit/s), then one width step down; 10 healthy seconds in a row -> bitrate x1.15 (width up once the bitrate suits it).
+// Caps: user cap / 50 Mbit/s / native width. Same logic as the iOS app's AutoQuality.swift; both are checked against ios/tests/adaptive_vectors.json.
+const AQ_WIDTHS=[640,960,1280,1600,1920,2560],AQ_MIN=3,AQ_GOOD=10,AQ_HOLD=4;
+function AutoQuality(startBitrate,maxBitrate=50,nativeWidth=0){
+const q={width:0,reason:'start',maxBitrate:Math.min(50,Math.max(AQ_MIN,maxBitrate)),nativeWidth};q.bitrate=Math.min(q.maxBitrate,Math.max(AQ_MIN,startBitrate));
+let congested=0,good=0,lastChange=-Infinity,hist=[];
+const ladder=()=>AQ_WIDTHS.filter(w=>q.nativeWidth===0||w<q.nativeWidth).concat([0]);
+const need=w=>{const full=q.nativeWidth>0?q.nativeWidth:2560,px=w===0?full:Math.min(w,full);return Math.min(q.maxBitrate,Math.max(AQ_MIN,Math.round(25*px/full)))};
+function judge(s){let why=null;
+if(s.rttMs!=null&&s.rttBestMs!=null&&s.rttMs>Math.max(80,s.rttBestMs*2.5+20))why='rtt '+s.rttMs.toFixed(0)+' ms (best '+s.rttBestMs.toFixed(0)+')';
+if(why==null&&(s.lateDelta||0)>=3)why=s.lateDelta+' late frames';
+if(s.latencyMs!=null){hist.push(s.latencyMs);if(hist.length>60)hist.shift();const base=Math.min(...hist);
+if(why==null&&hist.length>=5&&s.latencyMs>base+Math.max(100,base*1.5)&&s.latencyMs>hist[hist.length-4]+20)why='latency '+s.latencyMs.toFixed(0)+' ms rising (base '+base.toFixed(0)+')'}
+if(why==null&&(s.targetFps||0)>0&&(s.rxFps||0)<0.6*s.targetFps&&(s.targetKbps||0)>0&&(s.rxKbps||0)>0.7*s.targetKbps)why=(s.rxFps||0).toFixed(0)+' fps at full bitrate';
+return why}
+function stepDown(why){if(q.bitrate>AQ_MIN){q.bitrate=Math.max(AQ_MIN,Math.round(q.bitrate*0.7));q.reason='congestion: '+why;return true}
+const steps=ladder();let i=steps.indexOf(q.width);if(i<0)i=steps.length-1;if(i>0){q.width=steps[i-1];q.reason='congestion at '+AQ_MIN+' Mbps: '+why;return true}return false}
+function stepUp(){const steps=ladder();let i=steps.indexOf(q.width);if(i<0)i=steps.length-1;
+if(i<steps.length-1&&q.bitrate>=need(steps[i+1])){q.width=steps[i+1];q.reason='healthy 10 s: wider';return true}
+if(q.bitrate<q.maxBitrate){q.bitrate=Math.min(q.maxBitrate,Math.max(q.bitrate+1,Math.round(q.bitrate*1.15)));q.reason='healthy 10 s: more bitrate';return true}
+if(i<steps.length-1){q.width=steps[i+1];q.reason='healthy 10 s: wider';return true}return false}
+q.reset=startBitrate=>{q.bitrate=Math.min(q.maxBitrate,Math.max(AQ_MIN,startBitrate));q.width=0;q.reason='start';congested=0;good=0;lastChange=-Infinity;hist=[]};
+// every second; returns true when bitrate / width changed (the caller POSTs /settings)
+q.update=(s,now)=>{const problem=judge(s);
+if(problem){congested++;good=0;if(congested>=2&&now-lastChange>=AQ_HOLD&&stepDown(problem)){lastChange=now;congested=0;return true}return false}
+congested=0;good++;if(good>=AQ_GOOD){good=0;if(stepUp()){lastChange=now;return true}q.reason='steady'}return false};
+q.summary=pixels=>'auto: '+q.bitrate+' Mbps '+(q.width===0?pixels:q.width)+'px — '+q.reason;
+return q}
+/*AUTOQ-END*/
 // ---- debug overlay (toolbar button cycles off / one line / full; pointer-events:none so it never takes touches) ----
 const dbgEl=document.querySelector('#dbg'),dbgBtn=document.querySelector('#dbgBtn');
 let dbgMode=Number(localStorage.getItem('playtouch-debug'))||0;
@@ -125,13 +155,24 @@ const z=s.sizes,v=m&&m.video,enc=v&&v.encoder,cs=z.decodedColour;
 if(m&&m.window)lines.push('Window     Mac window '+sz(m.window)+' pt = '+sz(m.windowPx)+' px (x'+m.backingScale+')  drawable '+sz(m.drawable)+'  encoded '+sz(m.encoded));
 lines.push('Client     view '+z.view.w+'×'+z.view.h+' x'+z.scale+' = '+sz(z.viewPx)+' px · decoded '+sz(z.decoded)+' · touch rect '+z.contentRect.w+'×'+z.contentRect.h+' @'+z.contentRect.x+','+z.contentRect.y+' · letterbox '+z.barsPx.x+'/'+z.barsPx.y+' px (x/y per side)');
 if(v)lines.push('Colour     game '+fmt(v.srcFormat)+' '+fmt(v.srcBitsPerChannel)+'-bit'+(v.hdr?' HDR/10-bit':' SDR')+(v.clampedToSDR?' (clamped to SDR)':'')+' · layer '+fmt(v.layerColorSpace)+(enc?' · encoder '+enc.codec.toUpperCase()+' '+fmt(enc.profile)+' L'+fmt(enc.level)+' '+fmt(enc.chroma)+' '+fmt(enc.bitDepth)+'-bit '+enc.range+' · tags '+enc.primaries+'/'+enc.transfer+'/'+enc.matrix:'')+(cs?' · decoded '+cs.primaries+'/'+cs.transfer+'/'+cs.matrix+' '+(cs.fullRange?'full':'limited'):''));
-{const al=audioLine();if(al)lines.push(al)}return lines.join('\n')}
+{const al=audioLine();if(al)lines.push(al);const ql=autoLine();if(ql)lines.push(ql)}return lines.join('\n')}
 function dbgApply(){dbgEl.hidden=dbgMode===0;dbgBtn.textContent='Debug: '+['off','line','full'][dbgMode];try{localStorage.setItem('playtouch-debug',String(dbgMode))}catch(e){}if(dbgMode)dbgRender()}
 function dbgRender(){dbgEl.textContent=dbgText()}
 dbgBtn.onclick=()=>{dbgMode=(dbgMode+1)%3;dbgApply()};
 async function dbgPing(){const t0=performance.now()*1000;try{const r=await fetch('/ping',{headers,cache:'no-store'});const t1=performance.now()*1000;if(!r.ok)return;const d=await r.json();if(typeof d.nowUs!=='number')return;dbg.sync.add({t0,t1,server:d.nowUs});dbg.ptsBase=d.ptsBaseUs||0}catch(e){}}
 async function dbgMac(){try{const r=await fetch('/stats',{headers,cache:'no-store'});if(r.ok)dbg.mac=(await r.json()).game}catch(e){}}
-setInterval(()=>{if(dbgMode&&!document.hidden)dbgPing()},500);
+// ---- adaptive quality in the browser (full mode): defaults to auto; picking a fixed width or bitrate in the Stream dialog turns it off
+const autoQ={on:false,q:null,codec:'',busy:false,lateSeen:0,settings:null};
+function autoLine(){return autoQ.on&&native&&autoQ.q?autoQ.q.summary((dbg.dec&&dbg.dec.w)||0):''}
+function autoHealth(q){const t=performance.now(),bytes=dbg.bytes.filter(x=>t-x[0]<2000).reduce((a,x)=>a+x[1],0),pkts=dbg.pkts.filter(x=>t-x<2000).length;
+const rec=dbg.sync.recent(3),total=dbg.late+dbg.decErr,s={rttMs:rec.length?statMedian(rec)/1000:null,rttBestMs:dbg.sync.rtt()==null?null:dbg.sync.rtt()/1000,rxKbps:Math.round(bytes*8/1000/2),targetKbps:q.bitrate*1000,rxFps:pkts/2,targetFps:targetFPS,lateDelta:Math.max(0,total-autoQ.lateSeen),latencyMs:dbg.lat.count()>=5?dbg.lat.median():null};autoQ.lateSeen=total;return s}
+async function autoApply(q){autoQ.busy=true;try{const next={...autoQ.settings,bitrate:q.bitrate,width:q.width,auto:true};const r=await fetch('/settings',{method:'POST',headers,body:JSON.stringify(next)});if(r.ok){const d=await r.json();autoQ.settings=d.settings;streamWidth=d.settings.width}}catch(e){}autoQ.busy=false}
+setInterval(async()=>{if(!autoQ.on||!native||document.hidden||autoQ.busy||!autoQ.settings)return;const st=autoQ.settings;
+if(!autoQ.q||autoQ.codec!==st.codec){autoQ.codec=st.codec;autoQ.q=AutoQuality(st.codec==='hevc'?20:25,50,Math.round(Math.max(innerWidth,innerHeight)*(window.devicePixelRatio||1)));
+if((st.bitrate!==0&&st.bitrate!==autoQ.q.bitrate)||![0,2560].includes(st.width))await autoApply(autoQ.q);return}
+autoQ.q.nativeWidth=Math.round(Math.max(innerWidth,innerHeight)*(window.devicePixelRatio||1));
+if(autoQ.q.update(autoHealth(autoQ.q),performance.now()/1000))await autoApply(autoQ.q)},1000);
+let pingTick=0;setInterval(()=>{if(document.hidden)return;pingTick++;if(dbgMode||(autoQ.on&&native&&pingTick%2===0))dbgPing()},500);
 setInterval(()=>{if(dbgMode===2&&!document.hidden)dbgMac()},1000);
 setInterval(()=>{if(dbgMode)dbgRender()},500);
 setInterval(()=>{if(dbgMode&&!document.hidden)fetch('/stats',{method:'POST',headers,body:JSON.stringify({id:dbg.id,stats:dbgSnapshot()})}).catch(()=>{})},2000);   // so the same numbers can be read with GET /stats from a laptop
@@ -157,13 +198,13 @@ setInterval(async()=>{if(document.hidden)return;try{const t0=performance.now(),s
 const dialog=document.querySelector('#settingsDialog'),errorLabel=document.querySelector('#settingError'),applyButton=document.querySelector('#apply');
 function setFields(s){for(const k of ['fps','width','quality'])document.getElementById(k).value=s[k];if(s.bitrate!==undefined)document.getElementById('bitrate').value=s.bitrate;if(s.codec)document.querySelector('#codec').value=s.codec;document.querySelector('#showTouches').checked=s.showTouches;document.querySelector('#qualityValue').textContent=qText(s.quality)}
 function qText(v){return native?(v/10).toFixed(1)+' Mbit/s':v+'%'}
-async function getSettings(){const r=await fetch('/settings',{headers});if(!r.ok)throw Error('Settings are not available yet');const data=await r.json();setFields(data.settings);targetFPS=data.settings.fps;streamWidth=data.settings.width}
+async function getSettings(){const r=await fetch('/settings',{headers});if(!r.ok)throw Error('Settings are not available yet');const data=await r.json();setFields(data.settings);autoQ.settings=data.settings;if(native&&localStorage.getItem('playtouch-auto')===null)localStorage.setItem('playtouch-auto',data.settings.bitrate===0&&[0,2560].includes(data.settings.width)?'1':'0');autoQ.on=native&&localStorage.getItem('playtouch-auto')!=='0';targetFPS=data.settings.fps;streamWidth=data.settings.width}
 document.querySelector('#settingsButton').onclick=async()=>{await reset();dialog.showModal();errorLabel.textContent='';try{await getSettings()}catch(e){errorLabel.textContent=e.message}};
 document.querySelector('#closeSettings').onclick=()=>dialog.close();
 document.querySelector('#quality').oninput=e=>document.querySelector('#qualityValue').textContent=qText(e.target.value);
 const presets={fast:{fps:60,width:640,quality:35},balanced:{fps:60,width:960,quality:45},sharp:{fps:30,width:1280,quality:70}},nativePresets={fast:{fps:60,width:1280,quality:45,bitrate:10},balanced:{fps:60,width:1920,quality:45,bitrate:20},sharp:{fps:60,width:2560,quality:45,bitrate:30}};
 for(const button of document.querySelectorAll('[data-preset]'))button.onclick=()=>setFields({...(native?nativePresets:presets)[button.dataset.preset],showTouches:document.querySelector('#showTouches').checked});
-applyButton.onclick=async()=>{applyButton.disabled=true;errorLabel.textContent='Applying…';const settings={fps:Number(document.querySelector('#fps').value),width:Number(document.querySelector('#width').value),quality:Number(document.querySelector('#quality').value),bitrate:native?Number(document.querySelector('#bitrate').value):0,showTouches:document.querySelector('#showTouches').checked,codec:native?document.querySelector('#codec').value:'h264'};try{if(settings.codec==='hevc'&&!await hevcSupported()){document.querySelector('#codec').value='h264';throw Error('This browser cannot decode HEVC. Keeping H.264.')}const r=await fetch('/settings',{method:'POST',headers,body:JSON.stringify(settings)});const data=await r.json();if(!r.ok)throw Error(data.error);targetFPS=data.settings.fps;streamWidth=data.settings.width;errorLabel.textContent='Saved';dialog.close()}catch(e){errorLabel.textContent=e.message}finally{applyButton.disabled=false}};
+applyButton.onclick=async()=>{applyButton.disabled=true;errorLabel.textContent='Applying…';const settings={fps:Number(document.querySelector('#fps').value),width:Number(document.querySelector('#width').value),quality:Number(document.querySelector('#quality').value),bitrate:native?Number(document.querySelector('#bitrate').value):0,showTouches:document.querySelector('#showTouches').checked,codec:native?document.querySelector('#codec').value:'h264'};if(native){autoQ.on=settings.width===0&&settings.bitrate===0;autoQ.q=null;try{localStorage.setItem('playtouch-auto',autoQ.on?'1':'0')}catch(e){}}try{if(settings.codec==='hevc'&&!await hevcSupported()){document.querySelector('#codec').value='h264';throw Error('This browser cannot decode HEVC. Keeping H.264.')}const r=await fetch('/settings',{method:'POST',headers,body:JSON.stringify(settings)});const data=await r.json();if(!r.ok)throw Error(data.error);targetFPS=data.settings.fps;streamWidth=data.settings.width;errorLabel.textContent='Saved';dialog.close()}catch(e){errorLabel.textContent=e.message}finally{applyButton.disabled=false}};
 let lastStats=performance.now();setInterval(()=>{const now=performance.now();displayFPS=Math.round(drawnFrames*1000/(now-lastStats));drawnFrames=0;lastStats=now;document.querySelector('#metrics').textContent='Showing '+displayFPS+' fps · target '+targetFPS+' fps. Choose Responsive for a lighter image.'+(native&&hostInfo&&hostInfo.window?' '+hostText(hostInfo):'')},1000);
 // Native image presentation avoids Android's desynchronized-canvas surface freezing after UI transitions.
 async function drawFrames(){let number=-1,shownURL='';while(true){if(document.hidden){await new Promise(r=>setTimeout(r,200));continue}let nextURL='';try{const response=await fetch('/frame?after='+number,{headers,cache:'no-store',signal:AbortSignal.timeout(8000)});if(response.status===204)continue;if(!response.ok)throw Error('Image not available yet');const blob=await response.blob();dbgRx(blob.size);dbgPkt();nextURL=URL.createObjectURL(blob);video.src=nextURL;await video.decode();if(shownURL)URL.revokeObjectURL(shownURL);shownURL=nextURL;nextURL='';number=Number(response.headers.get('X-Frame-Number'));drawnFrames++}catch(e){if(nextURL)URL.revokeObjectURL(nextURL);state.textContent='Connecting to image…';await new Promise(r=>setTimeout(r,300))}}}
@@ -200,7 +241,7 @@ activeCodec=hevc?'hevc':'h264';
 decoder=new VideoDecoder({output:onFrame,error:e=>{dbg.decErr++;state.textContent='Decoder: '+e.message;decoder=null;cfgKey='';needKey=true;if(activeCodec==='hevc')fallbackToH264('HEVC decoding failed: '+e.message);else requestKeyframe()}});
 decoder.configure({codec,description:avcC,optimizeForLatency:true,colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}});cfgKey=key;needKey=true}
 function onFrame(frame){if(pendingFrame){pendingFrame.close();dbg.late++}pendingFrame=frame;if(!paintHandle)paintHandle=requestAnimationFrame(paint)}
-function paint(){paintHandle=0;const f=pendingFrame;pendingFrame=null;if(!f)return;try{if(dbgMode&&dbg.sync.count()){const lat=latencyUs(performance.now()*1000,dbg.sync.offset(),dbg.ptsBase,f.timestamp)/1000;if(lat>=0&&lat<10000)dbg.lat.add(lat)}   // display time = when the frame is drawn
+function paint(){paintHandle=0;const f=pendingFrame;pendingFrame=null;if(!f)return;try{if((dbgMode||autoQ.on)&&dbg.sync.count()){const lat=latencyUs(performance.now()*1000,dbg.sync.offset(),dbg.ptsBase,f.timestamp)/1000;if(lat>=0&&lat<10000)dbg.lat.add(lat)}   // display time = when the frame is drawn
 const w=f.displayWidth,h=f.displayHeight;if(screenCanvas.width!==w||screenCanvas.height!==h){screenCanvas.width=w;screenCanvas.height=h}if(Math.abs(frameAspect-w/h)>.001){frameAspect=w/h;ratio=frameAspect;fit()}screenCtx.drawImage(f,0,0);drawnFrames++;if(dbgMode){const c=f.colorSpace;dbg.dec={w:w,h:h,cs:c?{primaries:c.primaries,transfer:c.transfer,matrix:c.matrix,fullRange:c.fullRange}:null}}}finally{f.close()}}
 function handlePacket(type,pts,payload){if(type===0)return configure(payload);if(type!==1&&type!==2)return;dbgPkt();if(type===1)dbg.keys++;if(!decoder||decoder.state!=='configured')return;if(type===1)needKey=false;else if(needKey)return;
 if(type===2&&decoder.decodeQueueSize>6){dbg.late++;needKey=true;requestKeyframe();return}
@@ -245,7 +286,7 @@ document.addEventListener('pointerdown',audioResume,{passive:true});
 async function audioInit(hostAudio){if(!hostAudio||!window.AudioDecoder||!(window.AudioContext||window.webkitAudioContext))return;aud.supported=true;audioBtn.hidden=false;muteBtn.hidden=false;audioUI();audioLoop()}
 async function start(){let mode='minimal',hostAudio=false;for(;;){try{const r=await fetch('/settings',{headers});if(r.ok){const d=await r.json();mode=d.inject||'minimal';targetFPS=d.settings.fps;streamWidth=d.settings.width;hostAudio=!!d.audio;break}}catch(e){}await sleep(500)}
 if(mode==='full'){let ok=false;try{ok=!!window.VideoDecoder&&(await VideoDecoder.isConfigSupported({codec:'avc1.64002a'})).supported}catch(e){}
-if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('label[for=quality]').hidden=true;document.querySelector('#quality').hidden=true;document.querySelector('#bitrateLabel').hidden=false;for(const[id,v,t]of [['fps',120,'120'],['width',1920,'1920 px'],['width',2560,'2560 px'],['width',0,'Native (screen width)']])document.getElementById(id).add(new Option(t,v));document.querySelector('#codecLabel').hidden=false;document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();audioInit(hostAudio);return}
+if(ok){native=true;screenCanvas.hidden=false;video.hidden=true;document.querySelector('label[for=quality]').hidden=true;document.querySelector('#quality').hidden=true;document.querySelector('#bitrateLabel').hidden=false;for(const[id,v,t]of [['fps',120,'120'],['width',1920,'1920 px'],['width',2560,'2560 px'],['width',0,'Auto (adaptive, up to the screen width)']])document.getElementById(id).add(new Option(t,v));document.querySelector('#codecLabel').hidden=false;document.querySelector('#showTouches').closest('label').hidden=true;getSettings().catch(()=>{});streamLoop();audioInit(hostAudio);return}
 notice('WebCodecs is unavailable here (it needs HTTPS and iOS 16.4 or newer), so the picture falls back to JPEG screen capture. The Mac needs Screen Recording permission for that. Tap to dismiss.')}
 getSettings().catch(()=>{});drawFrames()}
 // ---- remote keyboard: the game focused a text field (status.keyboard.active). iOS Safari opens its keyboard only from a tap, so the bar shows a button. ----
