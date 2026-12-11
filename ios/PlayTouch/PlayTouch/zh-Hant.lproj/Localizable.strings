@@ -103,3 +103,10 @@
 "Mute Mac: off" = "Mac 靜音：關";
 "Audio: %d kbps · buffer %d ms" = "聲音：%d kbps · 緩衝 %d ms";
 "Audio: %@" = "聲音：%@";
+"Microphone: on" = "麥克風：開";
+"Microphone: off" = "麥克風：關";
+"Mic: %d kbps" = "麥克風：%d kbps";
+"Mic: %@" = "麥克風：%@";
+"No microphone input available." = "找不到可用的麥克風。";
+"Microphone access is off. Allow it in Settings." = "麥克風權限是關的，請到「設定」允許。";
+"The game could not open its microphone input." = "遊戲端沒辦法接上麥克風輸入。";

@@ -38,6 +38,7 @@ PORT = 19470
 NATIVE_PORT = 19471
 VIDEO_PORT = 19472   # FrameTap stream inside the game (full mode)
 AUDIO_PORT = int(os.environ.get('PLAYTOUCH_AUDIO_PORT', '19473'))   # build/audio (Audio.swift) listens here, loopback only
+MIC_PORT = int(os.environ.get('PLAYTOUCH_MIC_PORT', '19474'))       # Mic.m inside the game listens here (opened by the first {"op":"mic","on":true})
 INJECT = os.environ.get('PLAYTOUCH_INJECT', 'minimal').strip().lower()
 if INJECT not in ('minimal', 'full'):
     raise SystemExit('PLAYTOUCH_INJECT 只能是 minimal 或 full')
@@ -360,6 +361,7 @@ def collect_stats():
             'host': {'viewers': len(stream.viewers), 'relayFps': stream.fps(), 'relayKbps': stream.kbps(), 'packets': stream.count, 'keyframes': stream.keys,
                      'streamError': stream.error if FULL else capture_error},
             'audio': {'viewers': len(audio.viewers), 'kbps': audio.kbps(), 'error': audio.error, 'macMuted': mute['saved'] is not None},
+            'mic': mic_stats(),
             'game': game, 'clients': clients}
 
 
@@ -378,7 +380,7 @@ def native(req):
 
 def build_dylib():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-    sources = ['TouchBridge.m', 'Gamepad.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
+    sources = ['TouchBridge.m', 'Gamepad.m', 'Mic.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
     dylib = BUILD / DYLIB_NAME
     newest = max((ROOT / name).stat().st_mtime for name in sources)
     if not dylib.exists() or dylib.stat().st_mtime < newest:
@@ -838,6 +840,95 @@ def mute_watchdog():
 atexit.register(lambda: set_mac_mute(False))
 
 
+# ---- microphone: iPhone -> game (inside the game, opt-in). POST /mic is one long chunked upload of 16 kHz mono int16 LE PCM; it is re-cut into
+# 20 ms packets ([u32 length][PCM]) for the game's loopback mic port. Mic.m (in the dylib) hooks the game's audio input lazily when the upload starts.
+MIC_PACKET = 640   # bytes = 20 ms
+mic_lock = threading.Lock()
+mic_state = {'generation': 0, 'active': False, 'bytes': 0, 'error': '', 'hooks': []}
+
+
+def mic_stats():
+    return {'active': mic_state['active'], 'bytes': mic_state['bytes'], 'error': mic_state['error'], 'hooks': mic_state['hooks']}
+
+
+def read_request_body(rfile, headers):
+    """Yields the request body in pieces: chunked transfer encoding, or Content-Length."""
+    if 'chunked' in headers.get('Transfer-Encoding', '').lower():
+        while True:
+            line = rfile.readline(64)
+            if not line:
+                raise EOFError('Upload ended')
+            size = int(line.split(b';')[0].strip() or b'0', 16)
+            if size == 0:
+                rfile.readline(64)
+                return
+            if size > 1_000_000:
+                raise ValueError('Chunk too large')
+            data = rfile.read(size)
+            if len(data) != size:
+                raise EOFError('Upload ended')
+            rfile.readline(4)   # the CRLF after the chunk
+            yield data
+        return
+    remaining = int(headers.get('Content-Length', '0'))
+    if not 0 < remaining <= 64_000_000:
+        raise ValueError('Invalid mic upload size')
+    while remaining:
+        data = rfile.read(min(remaining, 65536))
+        if not data:
+            raise EOFError('Upload ended')
+        remaining -= len(data)
+        yield data
+
+
+def mic_open():
+    """Arms the game's mic hooks (idempotent) and connects to its loopback mic port."""
+    reply = native({'op': 'mic', 'on': True})
+    if 'error' in reply:
+        raise OSError(reply['error'])
+    mic_state['hooks'] = reply.get('hooks', [])
+    for _ in range(20):   # the listener thread starts asynchronously
+        try:
+            conn = socket.create_connection(('127.0.0.1', MIC_PORT), timeout=2)
+            conn.settimeout(5)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.sendall((json.dumps({'token': TOKEN}) + '\n').encode())
+            return conn
+        except OSError:
+            time.sleep(.1)
+    raise OSError('The game did not open its microphone port')
+
+
+def relay_mic(rfile, headers):
+    """Returns the number of bytes forwarded. Raises on errors; a newer upload replaces this one."""
+    with mic_lock:
+        mic_state['generation'] += 1
+        generation = mic_state['generation']
+    conn = mic_open()
+    sent, pending = 0, b''
+    mic_state.update(active=True, error='')
+    try:
+        for data in read_request_body(rfile, headers):
+            if mic_state['generation'] != generation:
+                break   # replaced by a newer upload
+            pending += data
+            while len(pending) >= MIC_PACKET:
+                conn.sendall(struct.pack('!I', MIC_PACKET) + pending[:MIC_PACKET])
+                pending = pending[MIC_PACKET:]
+                sent += MIC_PACKET
+            mic_state['bytes'] += len(data)
+    finally:
+        conn.close()
+        with mic_lock:
+            if mic_state['generation'] == generation:
+                mic_state['active'] = False
+                try:
+                    native({'op': 'mic', 'on': False})   # the game hears silence again
+                except (OSError, ValueError):
+                    pass
+    return sent
+
+
 def read_exact(stream, count):
     result = bytearray()
     while len(result) < count:
@@ -1027,12 +1118,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_POST(self):
-        if self.path not in ('/input', '/settings', '/keyframe', '/stats', '/mute') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
+        if self.path not in ('/input', '/settings', '/keyframe', '/stats', '/mute', '/mic') or not self.allowed_host() or not self.valid_token(self.headers.get('X-PlayTouch-Token')):
             self.close_connection = True
             return self.reply(403, {'error': 'Unauthorized'})
         if self.headers.get('Origin') not in (None, f'{SCHEME}://127.0.0.1:{PORT}', f'{SCHEME}://{LAN_IP}:{PORT}'):
             self.close_connection = True
             return self.reply(403, {'error': 'Invalid origin'})
+        if self.path == '/mic':
+            try:
+                sent = relay_mic(self.rfile, self.headers)
+            except (OSError, EOFError, ValueError) as error:
+                mic_state['error'] = str(error) or error.__class__.__name__
+                self.close_connection = True
+                return self.reply(503, {'error': mic_state['error']})
+            return self.reply(200, {'ok': True, 'bytes': sent})
         if self.path == '/keyframe':
             stream.try_send({'keyframe': True})   # browser decoder fell behind and wants a fresh keyframe
             return self.reply(200, {'ok': True})

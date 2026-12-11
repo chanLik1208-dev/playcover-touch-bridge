@@ -30,6 +30,7 @@ final class PinningDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegat
     var mismatch: Bool { lock.lock(); defer { lock.unlock() }; return _mismatch }
     /// 資料串流用：由 StreamReceiver 設定
     weak var dataSink: DataSink?
+    var bodyStream: (@Sendable () -> InputStream?)?   // 串流上傳（麥克風）：URLSession 要新的 body stream 時呼叫
 
     init(endpoint: String, pins: PinStore) {
         self.endpoint = endpoint
@@ -72,6 +73,10 @@ final class PinningDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegat
     }
 
     // MARK: 串流資料轉發
+    func urlSession(_ session: URLSession, task: URLSessionTask, needNewBodyStream completionHandler: @escaping @Sendable (InputStream?) -> Void) {
+        completionHandler(bodyStream?())
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         dataSink?.didReceive(response: response, task: dataTask)

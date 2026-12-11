@@ -40,6 +40,8 @@
 	<string>Scan the QR code shown on the Mac to connect.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock the saved connection to your Mac.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>When you turn on the microphone, your phone's audio is sent to the game on your Mac (voice chat).</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to the PlayTouch host on your local network.</string>
 	<key>UIApplicationSceneManifest</key>

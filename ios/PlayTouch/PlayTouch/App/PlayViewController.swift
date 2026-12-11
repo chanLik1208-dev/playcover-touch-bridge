@@ -29,7 +29,7 @@ final class PlayViewController: UIViewController {
     private let hapticsButton = UIButton(type: .system)
     private let padLabel = UILabel()
     private static let hapticsKey = "playtouch.haptics"   // 預設開
-    private let audioButton = UIButton(type: .system), muteButton = UIButton(type: .system)   // 聲音（預設開）/ Mac 靜音（預設關）
+    private let audioButton = UIButton(type: .system), muteButton = UIButton(type: .system), micButton = UIButton(type: .system)   // 聲音（預設開）/ Mac 靜音（預設關）
     private static let audioKey = "playtouch.audio", muteKey = "playtouch.muteMac"
     private static let debugKey = "playtouch.debug"
     // 串流畫質：fps / 寬度 / 位元率三個選單（full 模式）
@@ -225,7 +225,7 @@ final class PlayViewController: UIViewController {
             self.setHaptics(!self.hapticsOn)
         }, for: .touchUpInside)
         setHaptics(hapticsOn)
-        for b in [audioButton, muteButton] {
+        for b in [audioButton, muteButton, micButton] {
             var c = UIButton.Configuration.tinted()
             c.buttonSize = .small
             c.baseForegroundColor = .white
@@ -234,8 +234,11 @@ final class PlayViewController: UIViewController {
         }
         audioButton.addAction(UIAction { [weak self] _ in self.map { $0.setAudio(!$0.audioOn) } }, for: .touchUpInside)
         muteButton.addAction(UIAction { [weak self] _ in self.map { $0.setMuteMac(!$0.muteOn) } }, for: .touchUpInside)
+        micButton.addAction(UIAction { [weak self] _ in self.map { $0.session.setMic(!$0.session.micWanted) } }, for: .touchUpInside)
+        session.onAudioState = { [weak self] in self?.refreshMicButton() }
         setAudio(audioOn)
         setMuteMac(muteOn)
+        refreshMicButton()
 
         let streamCaption = UILabel()
         streamCaption.text = NSLocalizedString("Stream quality", comment: "")
@@ -273,7 +276,7 @@ final class PlayViewController: UIViewController {
             button(NSLocalizedString("Reconnect", comment: "")) { [weak self] in self?.reconnect() },
             debugButton,
             hapticsButton, padLabel,
-            audioButton, muteButton,
+            audioButton, muteButton, micButton,
             codecCaption, codecControl,
             streamCaption, streamRow,
         ]
@@ -373,6 +376,12 @@ final class PlayViewController: UIViewController {
         UserDefaults.standard.set(on, forKey: Self.muteKey)
         session.setMuteMac(on)
         muteButton.configuration?.title = NSLocalizedString(on ? "Mute Mac: on" : "Mute Mac: off", comment: "")
+    }
+
+    /// 麥克風：預設關、不記住；開了才會請求權限並把手機的聲音送進遊戲
+    private func refreshMicButton() {
+        let on = session.micWanted
+        micButton.configuration?.title = NSLocalizedString(on ? "Microphone: on" : "Microphone: off", comment: "")
     }
 
     private func togglePanel() {

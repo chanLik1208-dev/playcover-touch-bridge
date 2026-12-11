@@ -18,6 +18,10 @@
 // "haptic" (UIImpactFeedbackGenerator medium + light(0.7) + UINotificationFeedbackGenerator success + UISelectionFeedbackGenerator) and "quit".
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
+#ifdef PROBE_MIC
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#endif
 #ifdef PROBE_GC
 #import <GameController/GameController.h>
 #endif
@@ -143,6 +147,27 @@ static UIWindow *gWindow;
 }
 @end
 
+#ifdef PROBE_MIC
+// PROBE_MIC=1 (tests/run_mic_catalyst_test.sh): a game that links AVFoundation / AudioToolbox like a voice-chat game would. "mictap" installs a tap on the
+// AVAudioEngine input node (the hook wraps it; the block never fires without a started engine), "render" calls AudioUnitRender through this image's own
+// GOT (the rebinding must have replaced it; the call fails on a NULL unit, which the wrapper must pass through untouched).
+static AVAudioEngine *gEngine;
+static void micProbeCommand(NSString *cmd) {
+    if ([cmd isEqual:@"mictap"]) {
+        @try {
+            gEngine = [AVAudioEngine new];
+            [gEngine.inputNode installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *b, AVAudioTime *t) {}];
+            printf("[probe] mictap installed\n");
+        } @catch (NSException *e) { printf("[probe] mictap failed %s\n", e.reason.UTF8String); }
+    } else if ([cmd isEqual:@"render"]) {
+        AudioUnitRenderActionFlags flags = 0; AudioTimeStamp ts = {0};
+        float data[512]; AudioBufferList list = {.mNumberBuffers = 1, .mBuffers = {{1, sizeof data, data}}};
+        OSStatus status = AudioUnitRender(NULL, &flags, &ts, 1, 512, &list);
+        printf("[probe] render status=%d\n", (int)status);
+    }
+}
+#endif
+
 static void handleCommand(NSString *line) {
     NSArray<NSString *> *p = [line componentsSeparatedByString:@" "];
     NSString *cmd = p.firstObject, *arg = p.count > 1 ? [[p subarrayWithRange:NSMakeRange(1, p.count - 1)] componentsJoinedByString:@" "] : @"";
@@ -189,6 +214,9 @@ static void handleCommand(NSString *line) {
     } else if ([cmd isEqual:@"quit"]) {
         exit(0);
     }
+#ifdef PROBE_MIC
+    micProbeCommand(cmd);
+#endif
     fflush(stdout);
 }
 
@@ -204,7 +232,7 @@ static void startCommandReader(void) {
 }
 
 int main(int argc, char **argv) {
-    if (getenv("PROBE_KEYBOARD") || getenv("PROBE_RESIZE") || getenv("PROBE_GAMEPAD")) startCommandReader();
+    if (getenv("PROBE_KEYBOARD") || getenv("PROBE_RESIZE") || getenv("PROBE_GAMEPAD") || getenv("PROBE_MIC")) startCommandReader();
 #ifdef PROBE_GC
     if (getenv("PROBE_GAMEPAD")) (void)[GCController class];   // a game that links GameController
 #endif

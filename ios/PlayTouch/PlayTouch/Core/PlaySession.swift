@@ -58,6 +58,10 @@ final class PlaySession {
     var onAudioState: (() -> Void)?
     private(set) var audioWanted = true                 // UI 的「聲音」開關
     private(set) var muteWanted = false                 // UI 的「Mac 靜音」開關
+    private(set) var micWanted = false                  // UI 的「麥克風」開關（預設關，不記住：每次都要使用者自己打開）
+    private(set) var micError = ""
+    private var mic: MicStreamer?
+    var micKbps: Int { mic?.kbps ?? 0 }
     private var audioTask: Task<Void, Never>?
     private var muteTask: Task<Void, Never>?
     var audioKbps: Int { audioPlayer.kbps() }
@@ -103,6 +107,7 @@ final class PlaySession {
         tasks.forEach { $0.cancel() }
         tasks = []
         stopAudio()
+        stopMic()
         await stopMute()
         viewportTask?.cancel()
         viewportSent = nil   // 重新連線後再送一次
@@ -335,6 +340,12 @@ final class PlaySession {
     // MARK: 遊戲聲音（GET /audio）與 Mac 靜音（POST /mute 的租約）
     func setAudio(_ on: Bool) { audioWanted = on; applyAudioState() }
     func setMuteMac(_ on: Bool) { muteWanted = on; applyAudioState() }
+    func setMic(_ on: Bool) {
+        micWanted = on
+        micError = ""
+        if on { startMic() } else { stopMic() }
+        onAudioState?()
+    }
 
     /// 依兩個開關（和連線狀態）啟停聲音串流與靜音租約；pause() 會全部停掉，重新連線後 run() 再叫一次。
     func applyAudioState() {
@@ -342,8 +353,44 @@ final class PlaySession {
         if audioWanted, hostHasAudio {
             if audioTask == nil { startAudio() }
         } else { stopAudio() }
+        if micWanted { startMic() }
         if muteWanted { if muteTask == nil { startMute() } } else if muteTask != nil { Task { await stopMute() } }
         onAudioState?()
+    }
+
+    /// 要權限、把 AVAudioSession 換成 playAndRecord、抓麥克風並上傳。任何一步失敗就把開關關回去並顯示原因。
+    private func startMic() {
+        guard mic == nil else { return }
+        let streamer = MicStreamer(api: api, pins: pins)
+        mic = streamer
+        streamer.onChange = { [weak self] in Task { @MainActor in self?.micError = streamer.error; self?.onAudioState?() } }
+        Task { [weak self] in
+            #if os(iOS)
+            let allowed = await MicStreamer.requestPermission()
+            guard allowed else { self?.micFailed(NSLocalizedString("Microphone access is off. Allow it in Settings.", comment: ""), streamer); return }
+            AudioSessionConfig.apply(microphone: true)
+            #endif
+            do { try streamer.start() } catch { self?.micFailed(error.localizedDescription, streamer) }
+        }
+    }
+
+    private func micFailed(_ message: String, _ streamer: MicStreamer) {
+        guard mic === streamer else { return }
+        streamer.stop()
+        mic = nil
+        micWanted = false
+        micError = message
+        onAudioState?()
+        onNotice?(message)
+    }
+
+    private func stopMic() {
+        guard let streamer = mic else { return }
+        mic = nil
+        streamer.stop()
+        #if os(iOS)
+        AudioSessionConfig.apply(microphone: false)
+        #endif
     }
 
     private func startAudio() {
@@ -351,7 +398,7 @@ final class PlaySession {
         player.desiredDelayMs = { [debug] pts in debug.audioDelayMs(audioPtsUs: pts) }
         audioTask = Task { [weak self] in
             #if os(iOS)
-            await MainActor.run { AudioSessionConfig.apply(microphone: false) }
+            AudioSessionConfig.apply(microphone: self?.micWanted ?? false)   // 麥克風開著時要維持 playAndRecord
             #endif
             var failures = 0
             while !Task.isCancelled {
@@ -450,9 +497,11 @@ final class PlaySession {
 
     /// 除錯浮層的聲音那一行（沒開聲音就沒有）：位元率 + 緩衝；失敗時顯示原因
     func audioSummary() -> String {
-        guard audioWanted, hostHasAudio else { return "" }
-        if !audioError.isEmpty, audioKbps == 0 { return "\n" + String(format: NSLocalizedString("Audio: %@", comment: ""), audioError) }
-        return "\n" + String(format: NSLocalizedString("Audio: %d kbps · buffer %d ms", comment: ""), audioKbps, audioBufferMs)
+        var mic = ""
+        if micWanted { mic = "\n" + (micError.isEmpty ? String(format: NSLocalizedString("Mic: %d kbps", comment: ""), micKbps) : String(format: NSLocalizedString("Mic: %@", comment: ""), micError)) }
+        guard audioWanted, hostHasAudio else { return mic }
+        if !audioError.isEmpty, audioKbps == 0 { return "\n" + String(format: NSLocalizedString("Audio: %@", comment: ""), audioError) + mic }
+        return "\n" + String(format: NSLocalizedString("Audio: %d kbps · buffer %d ms", comment: ""), audioKbps, audioBufferMs) + mic
     }
 
     /// 除錯浮層 / 面板用的一行：手把名稱 + 連線狀態 + 震動計數
