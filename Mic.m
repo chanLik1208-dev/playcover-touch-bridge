@@ -11,6 +11,7 @@
 #include <mach-o/nlist.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 
@@ -185,11 +186,19 @@ static OSStatus micRender(AudioUnit unit, AudioUnitRenderActionFlags *flags, con
     return status;
 }
 
-static _Atomic int gRebound;
+// ---- shared symbol rebinding (fishhook style) for the game's own images. Mic.m and AudioTap.m register the symbols they want replaced; one
+// dyld add-image callback applies the whole table to every image (existing ones when it is registered, later ones as they load). A symbol
+// registered after that walks the already-loaded images itself. Idempotent: a slot that already holds the replacement is left alone.
+#define PT_MAX_REBINDS 8
+static struct { const char *name; void *replacement; _Atomic int count; } gRebinds[PT_MAX_REBINDS];
+static _Atomic int gRebindCount;
+static BOOL gRebindRegistered;
+static pthread_mutex_t gRebindLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void micRebindImage(const struct mach_header *header, intptr_t slide) {
+static void ptRebindImage(const struct mach_header *header, intptr_t slide) {
     @try {
-        if (!header || header->magic != MH_MAGIC_64) return;
+        int tableSize = atomic_load(&gRebindCount);
+        if (!header || header->magic != MH_MAGIC_64 || tableSize == 0) return;
         Dl_info info;
         if (dladdr(header, &info) && info.dli_fname) {
             const char *path = info.dli_fname;
@@ -224,25 +233,50 @@ static void micRebindImage(const struct mach_header *header, intptr_t slide) {
                 for (size_t k = 0; k < count; k++) {
                     uint32_t symIndex = indirect[sec->reserved1 + k];
                     if (symIndex == INDIRECT_SYMBOL_ABS || symIndex == INDIRECT_SYMBOL_LOCAL || symIndex == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
-                    if (strcmp(strings + syms[symIndex].n_un.n_strx, "_AudioUnitRender") != 0 || slots[k] == (void *)micRender) continue;
-                    uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(vm_page_size - 1);
-                    BOOL isConst = !strcmp(seg->segname, "__DATA_CONST");
-                    if (isConst && vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
-                    slots[k] = (void *)micRender;
-                    if (isConst) vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ);
-                    atomic_fetch_add(&gRebound, 1);
+                    const char *name = strings + syms[symIndex].n_un.n_strx;
+                    for (int j = 0; j < tableSize; j++) {
+                        if (strcmp(name, gRebinds[j].name) != 0 || slots[k] == gRebinds[j].replacement) continue;
+                        uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(vm_page_size - 1);
+                        BOOL isConst = !strcmp(seg->segname, "__DATA_CONST");
+                        if (isConst && vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+                        slots[k] = gRebinds[j].replacement;
+                        if (isConst) vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ);
+                        atomic_fetch_add(&gRebinds[j].count, 1);
+                    }
                 }
             }
         }
     } @catch (NSException *e) {}
 }
 
+// Registers `name` (with its leading underscore) -> `replacement` and applies it. Returns the table index (for ptRebindCount) or -1 when full.
+int ptRebindSymbol(const char *name, void *replacement) {
+    pthread_mutex_lock(&gRebindLock);
+    int index = atomic_load(&gRebindCount);
+    if (index >= PT_MAX_REBINDS) { pthread_mutex_unlock(&gRebindLock); return -1; }
+    gRebinds[index].name = name;
+    gRebinds[index].replacement = replacement;
+    atomic_store(&gRebindCount, index + 1);
+    if (!gRebindRegistered) {
+        gRebindRegistered = YES;
+        _dyld_register_func_for_add_image(ptRebindImage);   // existing images now, images loaded later when they arrive
+    } else {
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) ptRebindImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+    }
+    pthread_mutex_unlock(&gRebindLock);
+    return index;
+}
+
+int ptRebindCount(int index) { return index >= 0 && index < PT_MAX_REBINDS ? atomic_load(&gRebinds[index].count) : 0; }
+
+static int gMicRebindIndex = -1;
+
 static BOOL micHookAudioUnit(void) {
     gRealRender = (RenderFn)dlsym(RTLD_DEFAULT, "AudioUnitRender");
     gGetProp = (GetPropFn)dlsym(RTLD_DEFAULT, "AudioUnitGetProperty");
     if (!gRealRender || !gGetProp) return NO;   // the game does not use AudioToolbox units
-    _dyld_register_func_for_add_image(micRebindImage);   // existing images now, images loaded later when they arrive
-    return YES;
+    gMicRebindIndex = ptRebindSymbol("_AudioUnitRender", (void *)micRender);
+    return gMicRebindIndex >= 0;
 }
 
 // ---------------------------------------------------------------- loopback listener (started by the first "mic on")
@@ -338,5 +372,5 @@ NSDictionary *ptMicInfo(void) {
     return @{@"mic": @{@"active": @(atomic_load(&gMicActive)), @"hooks": gMicHookNames ?: @[], @"rxBytes": @(atomic_load(&gMicBytes)),
                        @"tapInstalls": @(atomic_load(&gMicTapInstalls)), @"tapPatched": @(atomic_load(&gMicTapPatched)),
                        @"renderCalls": @(atomic_load(&gMicRenderCalls)), @"renderPatched": @(atomic_load(&gMicRenderPatched)),
-                       @"rebound": @(atomic_load(&gRebound))}};
+                       @"rebound": @(ptRebindCount(gMicRebindIndex))}};
 }

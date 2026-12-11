@@ -38,6 +38,9 @@ PORT = 19470
 NATIVE_PORT = 19471
 VIDEO_PORT = 19472   # FrameTap stream inside the game (full mode)
 AUDIO_PORT = int(os.environ.get('PLAYTOUCH_AUDIO_PORT', '19473'))   # build/audio (Audio.swift) listens here, loopback only
+AUDIO_MODE = os.environ.get('PLAYTOUCH_AUDIO', 'hook').strip().lower()   # hook: capture inside the game (AudioTap.m, no permission); sck: ScreenCaptureKit helper (Screen Recording)
+if AUDIO_MODE not in ('hook', 'sck'):
+    raise SystemExit('PLAYTOUCH_AUDIO 只能是 hook 或 sck')
 MIC_PORT = int(os.environ.get('PLAYTOUCH_MIC_PORT', '19474'))       # Mic.m inside the game listens here (opened by the first {"op":"mic","on":true})
 INJECT = os.environ.get('PLAYTOUCH_INJECT', 'minimal').strip().lower()
 if INJECT not in ('minimal', 'full'):
@@ -360,9 +363,17 @@ def collect_stats():
     return {'inject': INJECT, 'uptimeS': round(now - STARTED), 'settings': stream_settings, 'virtualDisplay': virtual, **notice_fields(),
             'host': {'viewers': len(stream.viewers), 'relayFps': stream.fps(), 'relayKbps': stream.kbps(), 'packets': stream.count, 'keyframes': stream.keys,
                      'streamError': stream.error if FULL else capture_error},
-            'audio': {'viewers': len(audio.viewers), 'kbps': audio.kbps(), 'error': audio.error, 'macMuted': mute['saved'] is not None},
+            'audio': {'viewers': len(audio.viewers), 'kbps': audio.kbps(), 'error': audio.error, 'macMuted': mute['saved'] is not None, 'mode': AUDIO_MODE,
+                      'source': audio_source(game)},
             'mic': mic_stats(),
             'game': game, 'clients': clients}
+
+
+def audio_source(game):
+    """Which capture path delivers the game's audio: the in-game hook path(s) that actually produced samples (AudioUnit:RemoteIO, AVAudioEngine, ...), or ScreenCaptureKit."""
+    if AUDIO_MODE == 'sck':
+        return 'ScreenCaptureKit'
+    return ((game or {}).get('audio') or {}).get('source') or ''
 
 
 def native(req):
@@ -380,7 +391,7 @@ def native(req):
 
 def build_dylib():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-    sources = ['TouchBridge.m', 'Gamepad.m', 'Mic.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
+    sources = ['TouchBridge.m', 'Gamepad.m', 'Mic.m', 'AudioTap.m'] + (['FrameTap.m', 'Headless.m', 'Viewport.m'] if FULL else [])
     dylib = BUILD / DYLIB_NAME
     newest = max((ROOT / name).stat().st_mtime for name in sources)
     if not dylib.exists() or dylib.stat().st_mtime < newest:
@@ -635,7 +646,7 @@ class AudioRelay:
 
     @property
     def available(self):
-        return (BUILD / 'audio').exists()
+        return AUDIO_MODE == 'hook' or (BUILD / 'audio').exists()
 
     def add_viewer(self):
         viewer = AudioViewer()
@@ -644,7 +655,7 @@ class AudioRelay:
                 viewer.push(self.config, config=True)
             self.viewers.add(viewer)
             if self.thread is None or not self.thread.is_alive():
-                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread = threading.Thread(target=self.run if AUDIO_MODE == 'sck' else self.run_hook, daemon=True)
                 self.thread.start()
         return viewer
 
@@ -677,6 +688,58 @@ class AudioRelay:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 process.terminate()
+
+    def run_hook(self):
+        """Hook mode: ask the game (AudioTap.m) to start capturing while someone listens, read its loopback audio port, relay the packets unchanged."""
+        failures = 0
+        while True:
+            with self.lock:
+                if not self.viewers:
+                    self.config = None
+                    break
+            started = time.monotonic()
+            try:
+                reply = native({'op': 'audio', 'on': True})
+                if 'error' in reply:
+                    raise OSError(reply['error'])
+                conn = None
+                for _ in range(30):   # the game opens its audio port while handling the request; retry briefly
+                    try:
+                        conn = socket.create_connection(('127.0.0.1', AUDIO_PORT), timeout=1)
+                        break
+                    except OSError:
+                        time.sleep(.1)
+                if conn is None:
+                    raise OSError('The game did not open its audio port')
+                with conn:
+                    conn.settimeout(2)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.sendall((json.dumps({'token': TOKEN}) + '\n').encode())
+                    self.error = ''
+                    while True:
+                        if not self.viewers:
+                            break
+                        header = self.recv_exact(conn, 4, idle=True)
+                        if header is None:   # nothing is playing: keep waiting (the game only sends while it renders audio)
+                            continue
+                        size, = struct.unpack('!I', header)
+                        if not 9 <= size <= 100_000:
+                            raise ValueError('Invalid audio packet size')
+                        body = self.recv_exact(conn, size)
+                        self.publish(body[0], header + body)
+                        failures = 0
+            except (OSError, EOFError, ValueError) as error:
+                self.error = str(error) or error.__class__.__name__
+                failures += 1
+            with self.lock:
+                idle = not self.viewers
+            if idle:
+                try:
+                    native({'op': 'audio', 'on': False})
+                except (OSError, ValueError):
+                    pass
+            if time.monotonic() - started < 3:
+                time.sleep(min(5, 1 + failures))
 
     def run(self):
         failures = 0
@@ -717,6 +780,8 @@ class AudioRelay:
                     conn.sendall((json.dumps({'token': TOKEN}) + '\n').encode())
                     self.error = ''
                     while True:
+                        if not self.viewers:
+                            break
                         header = self.recv_exact(conn, 4, idle=True)
                         if header is None:   # the game is silent: re-check that someone still listens
                             with self.lock:
@@ -1098,7 +1163,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def relay_audio(self):
         # Same chunked framing as /stream: each chunk is one packet (config first). 404 when the helper could not be built.
         if not audio.available:
-            return self.reply(404, {'error': 'Audio needs the build/audio helper (Audio.swift)'})
+            return self.reply(404, {'error': 'Audio needs the build/audio helper (Audio.swift) in PLAYTOUCH_AUDIO=sck mode'})
         viewer = audio.add_viewer()
         self.send_response(200)
         self.send_header('Content-Type', 'application/octet-stream')
@@ -1236,7 +1301,7 @@ def main():
             TOKEN = secrets.token_hex(32)
         session.write_text(json.dumps({'token': TOKEN}))
         session.chmod(0o600)
-        env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN, 'PLAYTOUCH_HEADLESS': '1' if HEADLESS else '0'}
+        env = {**os.environ, 'DYLD_INSERT_LIBRARIES': str(RUNTIME / DYLIB_NAME), 'PLAYTOUCH_TOKEN': TOKEN, 'PLAYTOUCH_HEADLESS': '1' if HEADLESS else '0', 'PLAYTOUCH_AUDIO': AUDIO_MODE}
         if FULL and HEADLESS_ASKED and stream_settings['fps'] >= 120 and 0 < main_display_hz() < 120:
             # 120 fps wanted on a 60 Hz Mac: the game reads its screen rate at launch, so the virtual display must exist first
             try:

@@ -152,7 +152,70 @@ static UIWindow *gWindow;
 // AVAudioEngine input node (the hook wraps it; the block never fires without a started engine), "render" calls AudioUnitRender through this image's own
 // GOT (the rebinding must have replaced it; the call fails on a NULL unit, which the wrapper must pass through untouched).
 static AVAudioEngine *gEngine;
+
+// Game-audio tone (tests/run_audio_catalyst_test.sh): "tone unit <rioc|def > <f32p|f32|s16> <rate> <amp>" plays a 440 Hz sine through an output AudioUnit render callback
+// set through THIS image's own AudioUnitSetProperty (so the rebound symbol sees it, like a game's), "tone engine <amp>" through an AVAudioEngine source node,
+// "tone stop" stops it, "tonestate" prints how many render calls happened. The tone is quiet (the test passes a small amp) but it is real output.
+static AudioUnit gToneUnit;
+static double gTonePhase, gToneRate = 48000, gToneAmp = 0.05;
+static int gToneFormat;   // 0 float32 non-interleaved stereo, 1 float32 interleaved stereo, 2 int16 interleaved stereo
+static _Atomic long gToneCalls;
+static OSStatus toneRender(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *io) {
+    atomic_fetch_add(&gToneCalls, 1);
+    for (UInt32 i = 0; i < frames; i++) {
+        float v = (float)(gToneAmp * sin(gTonePhase)); gTonePhase += 2 * M_PI * 440 / gToneRate; if (gTonePhase > 2 * M_PI) gTonePhase -= 2 * M_PI;
+        if (gToneFormat == 0) { ((float *)io->mBuffers[0].mData)[i] = v; ((float *)io->mBuffers[1].mData)[i] = v; }
+        else if (gToneFormat == 1) { ((float *)io->mBuffers[0].mData)[i * 2] = v; ((float *)io->mBuffers[0].mData)[i * 2 + 1] = v; }
+        else { ((int16_t *)io->mBuffers[0].mData)[i * 2] = (int16_t)(v * 32767); ((int16_t *)io->mBuffers[0].mData)[i * 2 + 1] = (int16_t)(v * 32767); }
+    }
+    return noErr;
+}
+static void toneCommand(NSArray<NSString *> *p) {
+    if ([p[1] isEqual:@"unit"] && p.count >= 6) {
+        OSType sub = [p[2] hasPrefix:@"rioc"] ? 'rioc' : 'def ';
+        NSString *f = p[3];
+        gToneFormat = [f isEqual:@"f32p"] ? 0 : ([f isEqual:@"f32"] ? 1 : 2);
+        gToneRate = p[4].doubleValue; gToneAmp = p[5].doubleValue;
+        AudioComponentDescription d = {kAudioUnitType_Output, sub, kAudioUnitManufacturer_Apple, 0, 0};
+        AudioComponent c = AudioComponentFindNext(NULL, &d);
+        OSStatus st = c ? AudioComponentInstanceNew(c, &gToneUnit) : -1;
+        AudioStreamBasicDescription a = {.mSampleRate = gToneRate, .mFormatID = kAudioFormatLinearPCM, .mChannelsPerFrame = 2};
+        if (gToneFormat == 0) { a.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsPacked; a.mBitsPerChannel = 32; a.mBytesPerFrame = 4; }
+        else if (gToneFormat == 1) { a.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked; a.mBitsPerChannel = 32; a.mBytesPerFrame = 8; }
+        else { a.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked; a.mBitsPerChannel = 16; a.mBytesPerFrame = 4; }
+        a.mFramesPerPacket = 1; a.mBytesPerPacket = a.mBytesPerFrame;
+        OSStatus s1 = st == noErr ? AudioUnitSetProperty(gToneUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &a, sizeof a) : st;
+        AURenderCallbackStruct cb = {toneRender, NULL};
+        OSStatus s2 = st == noErr ? AudioUnitSetProperty(gToneUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb) : st;
+        OSStatus s3 = st == noErr ? AudioUnitInitialize(gToneUnit) : st;
+        OSStatus s4 = st == noErr ? AudioOutputUnitStart(gToneUnit) : st;
+        printf("[probe] tone unit %s new=%d fmt=%d cb=%d init=%d start=%d\n", p[2].UTF8String, (int)st, (int)s1, (int)s2, (int)s3, (int)s4);
+    } else if ([p[1] isEqual:@"engine"]) {
+        gToneAmp = p.count > 2 ? p[2].doubleValue : 0.05;
+        @try {
+            gEngine = [AVAudioEngine new];
+            AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:2];
+            gToneRate = 44100; gToneFormat = 0;
+            AVAudioSourceNode *node = [[AVAudioSourceNode alloc] initWithFormat:fmt renderBlock:^OSStatus(BOOL *silence, const AudioTimeStamp *ts, AVAudioFrameCount frames, AudioBufferList *io) {
+                return toneRender(NULL, NULL, ts, 0, frames, io);
+            }];
+            [gEngine attachNode:node];
+            [gEngine connect:node to:gEngine.mainMixerNode format:fmt];
+            NSError *err = nil;
+            BOOL ok = [gEngine startAndReturnError:&err];
+            printf("[probe] tone engine started=%d %s\n", ok, err.localizedDescription.UTF8String ?: "");
+        } @catch (NSException *e) { printf("[probe] tone engine failed %s\n", e.reason.UTF8String); }
+    } else if ([p[1] isEqual:@"stop"]) {
+        if (gToneUnit) { AudioOutputUnitStop(gToneUnit); gToneUnit = NULL; }
+        [gEngine stop];
+        printf("[probe] tone stopped\n");
+    }
+}
+
 static void micProbeCommand(NSString *cmd) {
+    NSArray<NSString *> *tp = [cmd componentsSeparatedByString:@" "];
+    if ([tp.firstObject isEqual:@"tone"] && tp.count >= 2) { toneCommand(tp); return; }
+    if ([cmd isEqual:@"tonestate"]) { printf("[probe] tonestate calls=%ld\n", atomic_load(&gToneCalls)); return; }
     if ([cmd isEqual:@"mictap"]) {
         @try {
             gEngine = [AVAudioEngine new];
@@ -215,7 +278,7 @@ static void handleCommand(NSString *line) {
         exit(0);
     }
 #ifdef PROBE_MIC
-    micProbeCommand(cmd);
+    micProbeCommand(line);
 #endif
     fflush(stdout);
 }

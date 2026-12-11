@@ -13,6 +13,9 @@ extern NSArray *ptHapticsDrain(void);               // Gamepad.m: queued game ha
 extern NSDictionary *ptPadApply(NSDictionary *req); // Gamepad.m: {"op":"pad","id":0,"state":{...}}
 extern NSDictionary *ptMicHandle(NSDictionary *req);  // Mic.m: {"op":"mic","on":true|false}
 extern NSDictionary *ptMicInfo(void);                // Mic.m: mic hooks / counters (empty until used)
+extern void ptAudioEarlyInstall(void);                // AudioTap.m: cheap, dormant hooks (main queue after launch, never the constructor)
+extern NSDictionary *ptAudioHandle(NSDictionary *req); // AudioTap.m: {"op":"audio","on":true|false}
+extern NSDictionary *ptAudioInfo(void);               // AudioTap.m: capture source / counters (empty until audio was turned on once)
 extern NSDictionary *ptGamepadInfo(void);           // Gamepad.m: pads / hapTotal / hapHooks (empty until used)
 
 // Loaded only for this launch. The installed game and PlayTools stay unchanged.
@@ -174,6 +177,7 @@ static NSDictionary *handleOffMain(NSDictionary *req) {
     reply[@"nowUs"] = @(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000);
     reply[@"ptsBaseUs"] = @0;
 #endif
+    [reply addEntriesFromDictionary:ptAudioInfo()];   // atomics only: safe off the main queue
     return reply;
 }
 
@@ -205,6 +209,7 @@ static NSDictionary *handle(NSDictionary *req) {
         return padReply;
     }
     if ([req[@"op"] isEqual:@"mic"]) return ptMicHandle(req);
+    if ([req[@"op"] isEqual:@"audio"]) return ptAudioHandle(req);
     Class cls = NSClassFromString(@"PTFakeMetaTouch");
     SEL sel = NSSelectorFromString(@"fakeTouchId:AtPoint:withTouchPhase:inWindow:onView:");
     if (![cls respondsToSelector:sel]) return @{@"error": @"PlayTools touch API unavailable"};
@@ -251,6 +256,7 @@ static NSDictionary *handle(NSDictionary *req) {
     NSMutableDictionary *reply = [@{@"ok":@YES, @"pid":@(getpid()), @"windowReady":@(w != nil), @"width":@(w.bounds.size.width), @"height":@(w.bounds.size.height), @"active":points, @"keyboard":keyboardInfo()} mutableCopy];
     [reply addEntriesFromDictionary:ptGamepadInfo()];
     [reply addEntriesFromDictionary:ptMicInfo()];
+    [reply addEntriesFromDictionary:ptAudioInfo()];
     if (wantsHaptics) reply[@"haptics"] = ptHapticsDrain();
 #ifdef PLAYTOUCH_FULL
     reply[@"deliveredEvents"] = @(delivered);
@@ -266,6 +272,7 @@ __attribute__((constructor)) static void startBridge(void) {
     secret = [[NSString alloc] initWithUTF8String:value];
     dispatch_async(dispatch_get_main_queue(), ^{
         contacts = [NSMutableDictionary dictionary];
+        ptAudioEarlyInstall();   // game audio -> phone: rebinds AudioUnitSetProperty / hooks AVAudioEngine start; captures nothing until {"op":"audio","on":true}
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[UITextFieldTextDidBeginEditingNotification, UITextViewTextDidBeginEditingNotification]) {
             [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { gEditing = note.object; }];
